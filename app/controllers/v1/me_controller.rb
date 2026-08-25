@@ -1,6 +1,10 @@
+# app/controllers/v1/me_controller.rb
+
 module V1
   class MeController < ApplicationController
     include JwtAuth
+
+    DEBUG_LOGGING = false
 
     before_action :authenticate_user!
 
@@ -29,16 +33,16 @@ module V1
         last_seen_at: u.last_seen_at,
         phone_verified_at: u.phone_verified_at,
 
-        # âœ… Backend/Rails premium access for the mobile app gate
+        # Backend/Rails premium access for the mobile app gate
         support_subscription_active: support_subscription_active_for(u),
         support_calls_unlimited: call_usage[:support_calls_unlimited],
 
-        # âœ… Call usage fields for the mobile app settings menu
+        # Call usage fields for the mobile app settings menu
         current_calls_this_month: call_usage[:current_calls_this_month],
         monthly_call_limit: call_usage[:monthly_call_limit],
         calls_left_this_month: call_usage[:calls_left_this_month],
 
-        # âœ… Extra debug-friendly fields
+        # Extra debug-friendly fields
         active_call_cycle_id: call_usage[:active_call_cycle_id],
         call_cycle_start_at: call_usage[:call_cycle_start_at],
         call_cycle_end_at: call_usage[:call_cycle_end_at]
@@ -48,11 +52,16 @@ module V1
     def destroy
       user = current_user
 
-      Rails.logger.info("ðŸ§¹ [ME] account deletion requested user_id=#{user.id}")
+      debug_log(
+        "account deletion requested",
+        user_id: user.id
+      )
 
       user.delete_account!
 
-      Rails.logger.info("ðŸ§¹ [ME] account deleted/anonymized user_id=#{user.id}")
+      Rails.logger.info(
+        "[ME] account deleted/anonymized user_id=#{user.id}"
+      )
 
       render json: {
         ok: true,
@@ -60,7 +69,8 @@ module V1
       }
     rescue => e
       Rails.logger.error(
-        "âŒ [ME] account deletion failed user_id=#{current_user&.id}: #{e.class} - #{e.message}"
+        "[ME] account deletion failed user_id=#{current_user&.id}: " \
+        "#{e.class} - #{e.message}"
       )
 
       render json: {
@@ -81,7 +91,11 @@ module V1
         false
       end
     rescue => e
-      Rails.logger.error("âŒ [ME] support_subscription_active_for failed user_id=#{user&.id}: #{e.class} - #{e.message}")
+      Rails.logger.error(
+        "[ME] support_subscription_active_for failed " \
+        "user_id=#{user&.id}: #{e.class} - #{e.message}"
+      )
+
       false
     end
 
@@ -89,7 +103,6 @@ module V1
       return default_call_usage_payload unless user
 
       active_cycle = active_support_call_cycle_for(user)
-
       unlimited = support_calls_unlimited_for(user)
 
       calls_allowed =
@@ -110,8 +123,14 @@ module V1
 
       calls_left = [calls_allowed - calls_used, 0].max
 
-      Rails.logger.info(
-        "ðŸ“ž [ME] call usage payload user_id=#{user.id} cycle_id=#{active_cycle&.id} calls_used=#{calls_used} calls_allowed=#{calls_allowed} calls_left=#{calls_left}"
+      debug_log(
+        "call usage payload",
+        user_id: user.id,
+        cycle_id: active_cycle&.id,
+        calls_used: calls_used,
+        calls_allowed: calls_allowed,
+        calls_left: calls_left,
+        unlimited: unlimited
       )
 
       {
@@ -124,7 +143,11 @@ module V1
         call_cycle_end_at: active_cycle&.cycle_end_at
       }
     rescue => e
-      Rails.logger.error("âŒ [ME] call_usage_payload_for failed user_id=#{user&.id}: #{e.class} - #{e.message}")
+      Rails.logger.error(
+        "[ME] call_usage_payload_for failed " \
+        "user_id=#{user&.id}: #{e.class} - #{e.message}"
+      )
+
       default_call_usage_payload
     end
 
@@ -133,11 +156,19 @@ module V1
 
       SupportCallCycle
         .where(user_id: user.id)
-        .where("cycle_start_at <= ? AND cycle_end_at >= ?", Time.current, Time.current)
+        .where(
+          "cycle_start_at <= ? AND cycle_end_at >= ?",
+          Time.current,
+          Time.current
+        )
         .order(cycle_start_at: :desc)
         .first
     rescue => e
-      Rails.logger.error("âŒ [ME] active_support_call_cycle_for failed user_id=#{user&.id}: #{e.class} - #{e.message}")
+      Rails.logger.error(
+        "[ME] active_support_call_cycle_for failed " \
+        "user_id=#{user&.id}: #{e.class} - #{e.message}"
+      )
+
       nil
     end
 
@@ -155,15 +186,35 @@ module V1
 
     def support_calls_unlimited_for(user)
       return false unless user
-      return user.support_calls_unlimited? if user.respond_to?(:support_calls_unlimited?)
+
+      if user.respond_to?(:support_calls_unlimited?)
+        return user.support_calls_unlimited?
+      end
 
       admin_user?(user) || support_subscription_active_for(user)
+    rescue => e
+      Rails.logger.error(
+        "[ME] support_calls_unlimited_for failed " \
+        "user_id=#{user&.id}: #{e.class} - #{e.message}"
+      )
+
+      false
     end
 
     def admin_user?(user)
       user.role.to_s == "admin" ||
         user.role.to_s == "super_admin" ||
         (user.respond_to?(:admin?) && user.admin?)
+    end
+
+    def debug_log(message, data = {})
+      return unless DEBUG_LOGGING
+
+      if data.present?
+        Rails.logger.info("[ME] #{message} #{data.inspect}")
+      else
+        Rails.logger.info("[ME] #{message}")
+      end
     end
   end
 end

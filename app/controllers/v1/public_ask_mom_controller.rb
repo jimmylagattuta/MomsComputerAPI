@@ -5,6 +5,8 @@ require "digest"
 
 module V1
   class PublicAskMomController < ApplicationController
+    DEBUG_LOGGING = false
+
     skip_before_action :authenticate_user!, raise: false
 
     def create
@@ -42,12 +44,12 @@ module V1
 
       guest_key = Digest::SHA256.hexdigest(guest_id)
 
-      Rails.logger.info(
-        "[PUBLIC_ASK_MOM] create " \
-        "guest_id_digest=#{guest_key} " \
-        "text_len=#{text.length} " \
-        "images=#{uploaded_images.length} " \
-        "stream_id=#{stream_id.presence || "none"}"
+      debug_log(
+        "create",
+        guest_id_digest: guest_key,
+        text_len: text.length,
+        images: uploaded_images.length,
+        stream_id_present: stream_id.present?
       )
 
       # ============================================================
@@ -65,11 +67,11 @@ module V1
 
       perf_log("tier_limits", stage_started_at)
 
-      Rails.logger.info(
-        "[PUBLIC_ASK_MOM] guest_subscription_check " \
-        "guest_id_digest=#{guest_key} " \
-        "tier=#{tier} " \
-        "anonymous_subscriber=#{anonymous_subscriber}"
+      debug_log(
+        "guest_subscription_check",
+        guest_id_digest: guest_key,
+        tier: tier,
+        anonymous_subscriber: anonymous_subscriber
       )
 
       # ============================================================
@@ -301,9 +303,27 @@ module V1
     def perf_log(stage, started_at)
       elapsed_ms = (perf_now - started_at) * 1000.0
 
-      Rails.logger.info(
-        "[PUBLIC_ASK_MOM_PERF] #{stage}=#{format('%.1f', elapsed_ms)}ms"
-      )
+      if DEBUG_LOGGING
+        Rails.logger.info(
+          "[PUBLIC_ASK_MOM_PERF] #{stage}=#{format('%.1f', elapsed_ms)}ms"
+        )
+      end
+
+      elapsed_ms
+    end
+
+    def debug_log(message, data = {})
+      return unless DEBUG_LOGGING
+
+      if data.present?
+        Rails.logger.info(
+          "[PUBLIC_ASK_MOM] #{message} #{data.inspect}"
+        )
+      else
+        Rails.logger.info(
+          "[PUBLIC_ASK_MOM] #{message}"
+        )
+      end
     end
 
     def first_guest_message_today?(guest_key)

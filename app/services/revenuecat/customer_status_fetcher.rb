@@ -7,6 +7,8 @@ require "time"
 
 module Revenuecat
   class CustomerStatusFetcher
+    DEBUG_LOGGING = false
+
     API_BASE_URL = "https://api.revenuecat.com"
     API_VERSION_PATH = "/v1"
 
@@ -43,30 +45,30 @@ module Revenuecat
       api_key = revenuecat_api_key
 
       if api_key.blank?
-        debug_log("missing_api_key", {
-          app_user_id: @app_user_id,
+        debug_log(
+          "missing_api_key",
           checked_env_keys: revenuecat_api_key_env_names
-        })
+        )
 
         return inactive_result(reason: "missing_revenuecat_api_key")
       end
 
-      debug_log("start", {
-        app_user_id: @app_user_id,
+      debug_log(
+        "start",
+        app_user_id_present: @app_user_id.present?,
         api_base_url: API_BASE_URL,
         entitlement_keys_expected: premium_entitlement_keys,
-        api_key_present: true,
-        api_key_prefix: safe_key_prefix(api_key)
-      })
+        api_key_present: true
+      )
 
       response = fetch_customer(api_key)
 
       unless response.is_a?(Net::HTTPSuccess)
-        debug_log("http_error", {
-          app_user_id: @app_user_id,
+        debug_log(
+          "http_error",
           status: response.code.to_i,
           body: safe_response_summary(response.body)
-        })
+        )
 
         return inactive_result(
           reason: "revenuecat_http_error",
@@ -80,11 +82,11 @@ module Revenuecat
       payload = parse_json(response.body)
 
       unless payload.is_a?(Hash)
-        debug_log("invalid_json_response", {
-          app_user_id: @app_user_id,
+        debug_log(
+          "invalid_json_response",
           status: response.code.to_i,
           body: safe_response_summary(response.body)
-        })
+        )
 
         return inactive_result(
           reason: "invalid_revenuecat_response"
@@ -97,38 +99,35 @@ module Revenuecat
 
       result = result_from_subscriber(subscriber)
 
-      debug_log("result", {
-        app_user_id: @app_user_id,
+      debug_log(
+        "result",
         active: result.active?,
         entitlement_key: result.entitlement_key,
         product_id: result.product_id,
         expires_at: result.expires_at,
-        original_app_user_id: result.original_app_user_id,
         store: result.store,
         environment: result.environment
-      })
+      )
 
       result
     rescue Timeout::Error => e
       Rails.logger.error(
-        "[RC_STATUS] timeout app_user_id=#{@app_user_id.inspect} " \
-        "#{e.class}: #{e.message}"
+        "[RC_STATUS] timeout #{e.class}: #{e.message}"
       )
 
       inactive_result(reason: "revenuecat_timeout")
     rescue SocketError, Errno::ECONNREFUSED, Errno::ECONNRESET => e
       Rails.logger.error(
-        "[RC_STATUS] network_error app_user_id=#{@app_user_id.inspect} " \
-        "#{e.class}: #{e.message}"
+        "[RC_STATUS] network_error #{e.class}: #{e.message}"
       )
 
       inactive_result(reason: "revenuecat_network_error")
     rescue => e
       Rails.logger.error(
-        "[RC_STATUS] failed app_user_id=#{@app_user_id.inspect} " \
-        "#{e.class}: #{e.message}"
+        "[RC_STATUS] failed #{e.class}: #{e.message}"
       )
-      Rails.logger.error(e.backtrace.first(20).join("\n"))
+
+      Rails.logger.error(e.backtrace.first(20).join("\n")) if e.backtrace.present?
 
       inactive_result(
         reason: "revenuecat_status_fetch_failed",
@@ -153,11 +152,11 @@ module Revenuecat
       request["Accept"] = "application/json"
       request["Content-Type"] = "application/json"
 
-      debug_log("request", {
+      debug_log(
+        "request",
         method: "GET",
-        url: "#{API_BASE_URL}#{API_VERSION_PATH}/subscribers/[APP_USER_ID]",
-        app_user_id: @app_user_id
-      })
+        url: "#{API_BASE_URL}#{API_VERSION_PATH}/subscribers/[APP_USER_ID]"
+      )
 
       Net::HTTP.start(
         uri.host,
@@ -168,11 +167,11 @@ module Revenuecat
       ) do |http|
         response = http.request(request)
 
-        debug_log("response", {
-          app_user_id: @app_user_id,
+        debug_log(
+          "response",
           status: response.code.to_i,
           success: response.is_a?(Net::HTTPSuccess)
-        })
+        )
 
         response
       end
@@ -199,9 +198,11 @@ module Revenuecat
         product_id = data["product_identifier"].presence
 
         subscription_data =
-          product_id.present? && subscriptions[product_id].is_a?(Hash) ?
-            subscriptions[product_id] :
+          if product_id.present? && subscriptions[product_id].is_a?(Hash)
+            subscriptions[product_id]
+          else
             {}
+          end
 
         rows << {
           key: key.to_s,
@@ -215,8 +216,8 @@ module Revenuecat
         }
       end
 
-      debug_log("active_entitlements", {
-        app_user_id: @app_user_id,
+      debug_log(
+        "active_entitlements",
         count: active_entitlements.length,
         entries: active_entitlements.map do |entry|
           {
@@ -227,7 +228,7 @@ module Revenuecat
             is_sandbox: entry[:is_sandbox]
           }
         end
-      })
+      )
 
       selected = select_premium_entitlement(active_entitlements)
 
@@ -291,29 +292,27 @@ module Revenuecat
       end
 
       if expected_match
-        debug_log("premium_entitlement_match", {
-          app_user_id: @app_user_id,
+        debug_log(
+          "premium_entitlement_match",
           match_type: "expected_key",
           entitlement_key: expected_match[:key],
           product_id: expected_match[:product_id]
-        })
+        )
 
         return expected_match
       end
 
-      # Your current mobile app treats any active RevenueCat entitlement as
-      # Premium (`isProActive(...) || activeKeys.length > 0`).
-      #
-      # Keep the backend behavior aligned with that existing app behavior.
+      # Keep the backend aligned with the mobile app:
+      # any active RevenueCat entitlement is treated as Premium.
       fallback = active_entitlements.first
 
-      debug_log("premium_entitlement_match", {
-        app_user_id: @app_user_id,
+      debug_log(
+        "premium_entitlement_match",
         match_type: "fallback_any_active_entitlement",
         entitlement_key: fallback[:key],
         product_id: fallback[:product_id],
         warning: "No configured premium entitlement key matched; using first active entitlement."
-      })
+      )
 
       fallback
     end
@@ -393,36 +392,14 @@ module Revenuecat
       subscriptions = subscriber["subscriptions"]
       subscriptions = {} unless subscriptions.is_a?(Hash)
 
-      debug_log("customer", {
-        app_user_id: @app_user_id,
+      debug_log(
+        "customer",
         http_status: status,
-        original_app_user_id: subscriber["original_app_user_id"],
         entitlement_keys: entitlements.keys,
-        entitlements: entitlements.map do |key, data|
-          {
-            key: key,
-            product_identifier: data.is_a?(Hash) ? data["product_identifier"] : nil,
-            expires_date: data.is_a?(Hash) ? data["expires_date"] : nil,
-            purchase_date: data.is_a?(Hash) ? data["purchase_date"] : nil
-          }
-        end,
+        entitlement_count: entitlements.length,
         subscription_product_ids: subscriptions.keys,
-        subscriptions: subscriptions.map do |product_id, data|
-          {
-            product_id: product_id,
-            expires_date: data.is_a?(Hash) ? data["expires_date"] : nil,
-            grace_period_expires_date:
-              data.is_a?(Hash) ? data["grace_period_expires_date"] : nil,
-            store: data.is_a?(Hash) ? data["store"] : nil,
-            is_sandbox: data.is_a?(Hash) ? data["is_sandbox"] : nil,
-            period_type: data.is_a?(Hash) ? data["period_type"] : nil,
-            billing_issues_detected_at:
-              data.is_a?(Hash) ? data["billing_issues_detected_at"] : nil,
-            unsubscribe_detected_at:
-              data.is_a?(Hash) ? data["unsubscribe_detected_at"] : nil
-          }
-        end
-      })
+        subscription_count: subscriptions.length
+      )
     end
 
     def safe_response_summary(body)
@@ -439,21 +416,12 @@ module Revenuecat
       end
     end
 
-    def safe_key_prefix(key)
-      value = key.to_s
-      return nil if value.blank?
-
-      if value.length <= 8
-        "[present]"
-      else
-        "#{value[0, 4]}…#{value[-4, 4]}"
-      end
-    end
-
     def debug_log(event, payload = {})
-      return unless ENV["DEBUG_RC_LINK"] == "true"
+      return unless DEBUG_LOGGING
 
-      Rails.logger.info("[RC_STATUS] #{event} #{payload.to_json}")
+      Rails.logger.info(
+        "[RC_STATUS] #{event} #{payload.to_json}"
+      )
     end
   end
 end

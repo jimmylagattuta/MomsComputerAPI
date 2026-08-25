@@ -2,6 +2,8 @@
 
 module Ringcentral
   class SyncBlockedCaller
+    DEBUG_LOGGING = false
+
     def self.call(user_arg = nil, time = Time.current, user: nil)
       resolved_user = user_arg || user
 
@@ -18,9 +20,9 @@ module Ringcentral
       return failure!("missing_phone") if normalized_phone.blank?
 
       if user.support_calls_unlimited?
-        Rails.logger.info(
-          "[RingCentral Sync Blocked Caller] Unlimited support calls; keeping user unblocked " \
-          "user_id=#{user.id} phone=#{normalized_phone}"
+        debug_log(
+          "unlimited support calls; keeping user unblocked",
+          user_id: user.id
         )
 
         return Ringcentral::UnblockPhoneNumber.call(normalized_phone)
@@ -29,48 +31,58 @@ module Ringcentral
       cycle = current_cycle
 
       unless cycle.present?
-        Rails.logger.info(
-          "[RingCentral Sync Blocked Caller] No current cycle; unblocking user_id=#{user.id} phone=#{normalized_phone}"
+        debug_log(
+          "no current cycle; keeping user unblocked",
+          user_id: user.id
         )
 
         return Ringcentral::UnblockPhoneNumber.call(normalized_phone)
       end
 
       if active_reconnect_buffer?
-        Rails.logger.info(
-          "[RingCentral Sync Blocked Caller] Active reconnect buffer; keeping user unblocked " \
-          "user_id=#{user.id} phone=#{normalized_phone}"
+        debug_log(
+          "active reconnect buffer; keeping user unblocked",
+          user_id: user.id,
+          cycle_id: cycle.id
         )
 
         return Ringcentral::UnblockPhoneNumber.call(normalized_phone)
       end
 
       if cycle.calls_used >= cycle.calls_allowed
-        Rails.logger.info(
-          "[RingCentral Sync Blocked Caller] Blocking over-limit user_id=#{user.id} " \
-          "phone=#{normalized_phone} calls_used=#{cycle.calls_used} calls_allowed=#{cycle.calls_allowed}"
+        debug_log(
+          "blocking over-limit user",
+          user_id: user.id,
+          cycle_id: cycle.id,
+          calls_used: cycle.calls_used,
+          calls_allowed: cycle.calls_allowed
         )
 
         return Ringcentral::BlockPhoneNumber.call(normalized_phone)
       end
 
-      Rails.logger.info(
-        "[RingCentral Sync Blocked Caller] Unblocking under-limit user_id=#{user.id} " \
-        "phone=#{normalized_phone} calls_used=#{cycle.calls_used} calls_allowed=#{cycle.calls_allowed}"
+      debug_log(
+        "unblocking under-limit user",
+        user_id: user.id,
+        cycle_id: cycle.id,
+        calls_used: cycle.calls_used,
+        calls_allowed: cycle.calls_allowed
       )
 
       Ringcentral::UnblockPhoneNumber.call(normalized_phone)
     rescue StandardError => e
       Rails.logger.error(
-        "[RingCentral Sync Blocked Caller] FAILED user_id=#{user&.id} " \
-        "#{e.class}: #{e.message}"
+        "[RingCentral Sync Blocked Caller] FAILED " \
+        "user_id=#{user&.id} #{e.class}: #{e.message}"
       )
-      Rails.logger.error(e.backtrace.first(10).join("\n"))
+
+      Rails.logger.error(
+        e.backtrace.first(10).join("\n")
+      ) if e.backtrace.present?
 
       {
         success: false,
         user_id: user&.id,
-        phone: normalized_phone,
         error_class: e.class.name,
         error_message: e.message
       }
@@ -99,16 +111,31 @@ module Ringcentral
 
     def failure!(reason)
       Rails.logger.error(
-        "[RingCentral Sync Blocked Caller] Cannot sync user_id=#{user&.id} reason=#{reason}"
+        "[RingCentral Sync Blocked Caller] Cannot sync " \
+        "user_id=#{user&.id} reason=#{reason}"
       )
 
       {
         success: false,
         user_id: user&.id,
-        phone: normalized_phone,
         error_class: "ValidationError",
         error_message: reason
       }
+    end
+
+    def debug_log(message, data = {})
+      return unless DEBUG_LOGGING
+
+      if data.present?
+        Rails.logger.info(
+          "[RingCentral Sync Blocked Caller] " \
+          "#{message} #{data.inspect}"
+        )
+      else
+        Rails.logger.info(
+          "[RingCentral Sync Blocked Caller] #{message}"
+        )
+      end
     end
   end
 end

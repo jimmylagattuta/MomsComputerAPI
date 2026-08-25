@@ -4,6 +4,8 @@ require "ringcentral"
 
 module Ringcentral
   class DropCallSession
+    DEBUG_LOGGING = false
+
     def self.call(event)
       new(event).call
     end
@@ -13,14 +15,15 @@ module Ringcentral
     end
 
     def call
-      return failure!("missing_telephony_session_id") if event.telephony_session_id.blank?
+      if event.telephony_session_id.blank?
+        return failure!("missing_telephony_session_id")
+      end
 
-      Rails.logger.info(
-        "[RingCentral Drop Session] Starting " \
-        "event_id=#{event.id} " \
-        "telephony_session_id=#{event.telephony_session_id} " \
-        "party_id=#{event.party_id} " \
-        "caller_phone=#{event.caller_phone}"
+      debug_log(
+        "starting",
+        event_id: event.id,
+        party_present: event.party_id.present?,
+        caller_phone_present: event.caller_phone.present?
       )
 
       rc = RingCentral.new(
@@ -31,13 +34,15 @@ module Ringcentral
 
       rc.authorize(jwt: ENV.fetch("RINGCENTRAL_JWT"))
 
-      path = "/restapi/v1.0/account/~/telephony/sessions/#{event.telephony_session_id}"
+      path =
+        "/restapi/v1.0/account/~/telephony/sessions/" \
+        "#{event.telephony_session_id}"
 
       response = rc.delete(path)
 
-      Rails.logger.info(
-        "[RingCentral Drop Session] Success " \
-        "event_id=#{event.id} response=#{response.body.inspect}"
+      debug_log(
+        "success",
+        event_id: event.id
       )
 
       {
@@ -49,7 +54,10 @@ module Ringcentral
         "[RingCentral Drop Session] FAILED " \
         "event_id=#{event.id} #{e.class}: #{e.message}"
       )
-      Rails.logger.error(e.backtrace.first(10).join("\n"))
+
+      Rails.logger.error(
+        e.backtrace.first(10).join("\n")
+      ) if e.backtrace.present?
 
       {
         success: false,
@@ -73,6 +81,14 @@ module Ringcentral
         error_class: "ValidationError",
         error_message: reason
       }
+    end
+
+    def debug_log(message, data = {})
+      return unless DEBUG_LOGGING
+
+      Rails.logger.info(
+        "[RingCentral Drop Session] #{message} #{data.inspect}"
+      )
     end
   end
 end

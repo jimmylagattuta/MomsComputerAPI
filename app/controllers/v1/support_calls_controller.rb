@@ -1,9 +1,12 @@
 class V1::SupportCallsController < ApplicationController
   include JwtAuth
 
+  DEBUG_LOGGING = false
+
   before_action :authenticate_user!
 
-  RINGCENTRAL_SUPPORT_NUMBER = ENV.fetch("RINGCENTRAL_SUPPORT_NUMBER", "+18002810692")
+  RINGCENTRAL_SUPPORT_NUMBER =
+    ENV.fetch("RINGCENTRAL_SUPPORT_NUMBER", "+18002810692")
 
   def create
     user = current_user
@@ -12,18 +15,21 @@ class V1::SupportCallsController < ApplicationController
     active_buffer_session = active_reconnect_buffer_session_for(user)
 
     if active_buffer_session.present?
-      Rails.logger.info(
-        "ðŸ“ž [SUPPORT CALL] active reconnect buffer found " \
-        "user_id=#{user.id} session_id=#{active_buffer_session.id} " \
-        "buffer_expires_at=#{active_buffer_session.buffer_expires_at}"
+      debug_log(
+        "active reconnect buffer found",
+        user_id: user.id,
+        session_id: active_buffer_session.id,
+        buffer_expires_at: active_buffer_session.buffer_expires_at
       )
     elsif !user.support_calls_unlimited? && !cycle.has_calls_remaining?
       sync_ringcentral_block_for_user(user)
 
-      Rails.logger.info(
-        "ðŸ“ž [SUPPORT CALL] blocked monthly limit reached " \
-        "user_id=#{user.id} calls_used=#{cycle.calls_used} " \
-        "calls_allowed=#{cycle.calls_allowed} calls_remaining=#{cycle.calls_remaining}"
+      debug_log(
+        "blocked monthly limit reached",
+        user_id: user.id,
+        calls_used: cycle.calls_used,
+        calls_allowed: cycle.calls_allowed,
+        calls_remaining: cycle.calls_remaining
       )
 
       return render json: {
@@ -42,11 +48,14 @@ class V1::SupportCallsController < ApplicationController
 
     user_phone_number = normalized_user_phone_number(user)
 
-    Rails.logger.info(
-      "ðŸ“ž [SUPPORT CALL] authorization requested " \
-      "user_id=#{user.id} user_phone_number=#{user_phone_number.inspect} " \
-      "calls_used=#{cycle.calls_used} calls_allowed=#{cycle.calls_allowed} " \
-      "calls_remaining=#{cycle.calls_remaining} reconnect_buffer=#{active_buffer_session.present?}"
+    debug_log(
+      "authorization requested",
+      user_id: user.id,
+      phone_present: user_phone_number.present?,
+      calls_used: cycle.calls_used,
+      calls_allowed: cycle.calls_allowed,
+      calls_remaining: cycle.calls_remaining,
+      reconnect_buffer: active_buffer_session.present?
     )
 
     if user_phone_number.blank?
@@ -68,7 +77,10 @@ class V1::SupportCallsController < ApplicationController
 
     support_call_session = user.support_call_sessions.create!(
       support_call_cycle: cycle,
-      status: active_buffer_session.present? ? "reconnect_buffer" : "allowed_pending_forward",
+      status:
+        active_buffer_session.present? ?
+          "reconnect_buffer" :
+          "allowed_pending_forward",
       started_at: Time.current,
       chargeable: false,
       buffer_expires_at: active_buffer_session&.buffer_expires_at,
@@ -76,16 +88,22 @@ class V1::SupportCallsController < ApplicationController
       to_phone: RINGCENTRAL_SUPPORT_NUMBER
     )
 
-    Rails.logger.info(
-      "ðŸ“ž [SUPPORT CALL] authorization session created " \
-      "session_id=#{support_call_session.id} user_id=#{user.id} " \
-      "status=#{support_call_session.status} reconnect_buffer=#{active_buffer_session.present?} " \
-      "call_number=#{RINGCENTRAL_SUPPORT_NUMBER}"
+    debug_log(
+      "authorization session created",
+      session_id: support_call_session.id,
+      user_id: user.id,
+      status: support_call_session.status,
+      reconnect_buffer: active_buffer_session.present?,
+      call_number_present: RINGCENTRAL_SUPPORT_NUMBER.present?
     )
 
     render json: {
       success: true,
-      message: authorization_message(user, cycle, active_buffer_session),
+      message: authorization_message(
+        user,
+        cycle,
+        active_buffer_session
+      ),
       call_number: RINGCENTRAL_SUPPORT_NUMBER,
       support_call_session_id: support_call_session.id,
       calls_allowed: cycle.calls_allowed,
@@ -98,10 +116,12 @@ class V1::SupportCallsController < ApplicationController
     }, status: :ok
   rescue StandardError => e
     Rails.logger.error(
-      "ðŸ“ž [SUPPORT CALL] authorization error " \
-      "#{e.class}: #{e.message}"
+      "[SUPPORT CALL] authorization error #{e.class}: #{e.message}"
     )
-    Rails.logger.error(e.backtrace.first(10).join("\n"))
+
+    Rails.logger.error(
+      e.backtrace.first(10).join("\n")
+    ) if e.backtrace.present?
 
     render json: {
       success: false,
@@ -139,18 +159,24 @@ class V1::SupportCallsController < ApplicationController
 
     result = Ringcentral::SyncAllowedCaller.call(user)
 
-    Rails.logger.info(
-      "ðŸ“ž [SUPPORT CALL] RingCentral allow sync complete " \
-      "user_id=#{user.id} result=#{result.inspect}"
+    debug_log(
+      "RingCentral allow sync complete",
+      user_id: user.id,
+      success: result_success?(result),
+      already_unblocked: result_value(result, :already_unblocked),
+      deleted_count: result_value(result, :deleted_count)
     )
 
     result
   rescue StandardError => e
     Rails.logger.error(
-      "ðŸ“ž [SUPPORT CALL] RingCentral allow sync failed " \
+      "[SUPPORT CALL] RingCentral allow sync failed " \
       "user_id=#{user.id} #{e.class}: #{e.message}"
     )
-    Rails.logger.error(e.backtrace.first(10).join("\n"))
+
+    Rails.logger.error(
+      e.backtrace.first(10).join("\n")
+    ) if e.backtrace.present?
 
     nil
   end
@@ -160,19 +186,55 @@ class V1::SupportCallsController < ApplicationController
 
     result = Ringcentral::SyncBlockedCaller.call(user)
 
-    Rails.logger.info(
-      "ðŸ“ž [SUPPORT CALL] RingCentral block sync complete " \
-      "user_id=#{user.id} result=#{result.inspect}"
+    debug_log(
+      "RingCentral block sync complete",
+      user_id: user.id,
+      success: result_success?(result),
+      already_blocked: result_value(result, :already_blocked),
+      created: result_value(result, :created)
     )
 
     result
   rescue StandardError => e
     Rails.logger.error(
-      "ðŸ“ž [SUPPORT CALL] RingCentral block sync failed " \
+      "[SUPPORT CALL] RingCentral block sync failed " \
       "user_id=#{user.id} #{e.class}: #{e.message}"
     )
-    Rails.logger.error(e.backtrace.first(10).join("\n"))
+
+    Rails.logger.error(
+      e.backtrace.first(10).join("\n")
+    ) if e.backtrace.present?
 
     nil
+  end
+
+  def result_success?(result)
+    return nil unless result.respond_to?(:[])
+
+    result[:success] || result["success"]
+  rescue
+    nil
+  end
+
+  def result_value(result, key)
+    return nil unless result.respond_to?(:[])
+
+    result[key] || result[key.to_s]
+  rescue
+    nil
+  end
+
+  def debug_log(message, data = {})
+    return unless DEBUG_LOGGING
+
+    if data.present?
+      Rails.logger.info(
+        "[SUPPORT CALL] #{message} #{data.inspect}"
+      )
+    else
+      Rails.logger.info(
+        "[SUPPORT CALL] #{message}"
+      )
+    end
   end
 end

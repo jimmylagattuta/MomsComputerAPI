@@ -4,6 +4,8 @@ require "ringcentral"
 
 module Ringcentral
   class UnblockPhoneNumber
+    DEBUG_LOGGING = false
+
     def self.call(phone)
       new(phone).call
     end
@@ -17,17 +19,15 @@ module Ringcentral
 
       return failure!("missing_phone") if normalized_phone.blank?
 
-      Rails.logger.info(
-        "[RingCentral Unblock Number] Starting phone=#{normalized_phone} " \
-        "extension_id=#{blocking_extension_id} path=#{caller_blocking_phone_numbers_path}"
+      debug_log(
+        "starting",
+        extension_configured: blocking_extension_id.present?
       )
 
       records = matching_blocked_records(normalized_phone)
 
       if records.empty?
-        Rails.logger.info(
-          "[RingCentral Unblock Number] No blocked records found phone=#{normalized_phone}"
-        )
+        debug_log("no blocked records found")
 
         return {
           success: true,
@@ -44,7 +44,10 @@ module Ringcentral
 
         next if record_id.blank?
 
-        response = rc_client.delete("#{caller_blocking_phone_numbers_path}/#{record_id}")
+        response =
+          rc_client.delete(
+            "#{caller_blocking_phone_numbers_path}/#{record_id}"
+          )
 
         deleted << {
           id: record_id,
@@ -52,9 +55,9 @@ module Ringcentral
         }
       end
 
-      Rails.logger.info(
-        "[RingCentral Unblock Number] Success phone=#{normalized_phone} " \
-        "deleted_count=#{deleted.length}"
+      debug_log(
+        "success",
+        deleted_count: deleted.length
       )
 
       {
@@ -66,10 +69,13 @@ module Ringcentral
       }
     rescue StandardError => e
       Rails.logger.error(
-        "[RingCentral Unblock Number] FAILED phone=#{phone.inspect} " \
-        "extension_id=#{blocking_extension_id} #{e.class}: #{e.message}"
+        "[RingCentral Unblock Number] FAILED " \
+        "#{e.class}: #{e.message}"
       )
-      Rails.logger.error(e.backtrace.first(10).join("\n"))
+
+      Rails.logger.error(
+        e.backtrace.first(10).join("\n")
+      ) if e.backtrace.present?
 
       {
         success: false,
@@ -101,7 +107,8 @@ module Ringcentral
     end
 
     def caller_blocking_phone_numbers_path
-      "/restapi/v1.0/account/~/extension/#{blocking_extension_id}/caller-blocking/phone-numbers"
+      "/restapi/v1.0/account/~/extension/" \
+        "#{blocking_extension_id}/caller-blocking/phone-numbers"
     end
 
     def matching_blocked_records(normalized_phone)
@@ -128,7 +135,7 @@ module Ringcentral
 
     def failure!(reason)
       Rails.logger.error(
-        "[RingCentral Unblock Number] Cannot unblock phone=#{phone.inspect} reason=#{reason}"
+        "[RingCentral Unblock Number] Cannot unblock reason=#{reason}"
       )
 
       {
@@ -137,6 +144,14 @@ module Ringcentral
         error_class: "ValidationError",
         error_message: reason
       }
+    end
+
+    def debug_log(message, data = {})
+      return unless DEBUG_LOGGING
+
+      Rails.logger.info(
+        "[RingCentral Unblock Number] #{message} #{data.inspect}"
+      )
     end
   end
 end

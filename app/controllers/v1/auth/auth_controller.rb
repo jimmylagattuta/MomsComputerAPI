@@ -1,7 +1,11 @@
+# app/controllers/v1/auth/auth_controller.rb
+
 module V1
   module Auth
     class AuthController < ApplicationController
       include JwtAuth
+
+      DEBUG_LOGGING = false
 
       before_action :authenticate_user!, only: [:logout, :change_password]
 
@@ -15,8 +19,10 @@ module V1
           token: phone_verification_token,
           phone: permitted[:phone]
         )
-          Rails.logger.info(
-            "ðŸ“± [AUTH] signup blocked: missing/invalid phone verification token phone=#{permitted[:phone].inspect} email=#{permitted[:email].inspect}"
+          debug_log(
+            "signup blocked: missing/invalid phone verification token",
+            phone_present: permitted[:phone].present?,
+            email_present: permitted[:email].present?
           )
 
           return render json: {
@@ -34,12 +40,30 @@ module V1
           begin
             UserMailer.welcome_email(user).deliver_later
           rescue => e
-            Rails.logger.error("âŒ [AUTH] welcome email failed for user_id=#{user.id}: #{e.class} - #{e.message}")
+            Rails.logger.error(
+              "[AUTH] welcome email failed user_id=#{user.id}: " \
+              "#{e.class} - #{e.message}"
+            )
           end
 
           token = jwt_for(user)
-          render json: { token: token, user: user_payload(user) }, status: :created
+
+          debug_log(
+            "signup succeeded",
+            user_id: user.id,
+            role: user.role
+          )
+
+          render json: {
+            token: token,
+            user: user_payload(user)
+          }, status: :created
         else
+          debug_log(
+            "signup validation failed",
+            error_count: user.errors.count
+          )
+
           render json: {
             error: "validation_error",
             details: user.errors.full_messages
@@ -48,21 +72,50 @@ module V1
       end
 
       def login
-        user = User.find_by(email: login_params[:email]&.downcase)
+        user = User.find_by(
+          email: login_params[:email]&.downcase
+        )
 
         if user&.deleted?
-          Rails.logger.info("ðŸ”’ [AUTH] deleted account login blocked user_id=#{user.id}")
-          return render json: { error: "invalid_credentials" }, status: :unauthorized
+          debug_log(
+            "deleted account login blocked",
+            user_id: user.id
+          )
+
+          return render json: {
+            error: "invalid_credentials"
+          }, status: :unauthorized
         end
 
         if user&.authenticate(login_params[:password])
-          user.update(last_login_at: Time.current, last_seen_at: Time.current)
+          user.update(
+            last_login_at: Time.current,
+            last_seen_at: Time.current
+          )
+
           user.reload
 
           token = jwt_for(user)
-          render json: { token: token, user: user_payload(user) }
+
+          debug_log(
+            "login succeeded",
+            user_id: user.id,
+            role: user.role
+          )
+
+          render json: {
+            token: token,
+            user: user_payload(user)
+          }
         else
-          render json: { error: "invalid_credentials" }, status: :unauthorized
+          debug_log(
+            "login failed",
+            email_present: login_params[:email].present?
+          )
+
+          render json: {
+            error: "invalid_credentials"
+          }, status: :unauthorized
         end
       end
 
@@ -70,33 +123,66 @@ module V1
         token = bearer_token
         payload = token.present? ? decode_jwt(token) : nil
 
-        return render json: { error: "missing_token" }, status: :unauthorized unless token
-        return render json: { error: "invalid_token" }, status: :unauthorized unless payload
+        return render(
+          json: { error: "missing_token" },
+          status: :unauthorized
+        ) unless token
+
+        return render(
+          json: { error: "invalid_token" },
+          status: :unauthorized
+        ) unless payload
 
         jti = payload["jti"].to_s
         exp = payload["exp"].to_i
 
-        return render json: { error: "invalid_token" }, status: :unauthorized if jti.blank? || exp.zero?
+        if jti.blank? || exp.zero?
+          return render(
+            json: { error: "invalid_token" },
+            status: :unauthorized
+          )
+        end
 
         RevokedToken.create!(
           jti: jti,
           expires_at: Time.at(exp)
         )
 
-        Rails.logger.info "ðŸ”’ [AUTH] logout revoked jti=#{jti} user_id=#{payload['user_id']}"
+        # Intentionally do not log the JWT jti.
+        debug_log(
+          "logout succeeded",
+          user_id: payload["user_id"]
+        )
 
         render json: { ok: true }
       rescue ActiveRecord::RecordNotUnique
+        debug_log(
+          "logout token already revoked",
+          user_id: payload&.dig("user_id")
+        )
+
         render json: { ok: true }
       end
 
       def change_password
-        Rails.logger.info(
-          "ðŸ”‘ [AUTH] change_password user_id=#{current_user&.id} current_present=#{change_password_params[:current_password].present?} new_present=#{change_password_params[:password].present?} confirm_present=#{change_password_params[:password_confirmation].present?}"
+        debug_log(
+          "change_password requested",
+          user_id: current_user&.id,
+          current_password_present:
+            change_password_params[:current_password].present?,
+          new_password_present:
+            change_password_params[:password].present?,
+          confirmation_present:
+            change_password_params[:password_confirmation].present?
         )
 
-        unless current_user.authenticate(change_password_params[:current_password])
-          Rails.logger.info("ðŸ”‘ [AUTH] current password check failed for user_id=#{current_user&.id}")
+        unless current_user.authenticate(
+          change_password_params[:current_password]
+        )
+          debug_log(
+            "current password check failed",
+            user_id: current_user&.id
+          )
 
           return render json: {
             error: "invalid_current_password",
@@ -104,8 +190,12 @@ module V1
           }, status: :unprocessable_entity
         end
 
-        if change_password_params[:current_password] == change_password_params[:password]
-          Rails.logger.info("ðŸ”‘ [AUTH] new password matched current password for user_id=#{current_user&.id}")
+        if change_password_params[:current_password] ==
+           change_password_params[:password]
+          debug_log(
+            "new password matched current password",
+            user_id: current_user&.id
+          )
 
           return render json: {
             error: "password_unchanged",
@@ -115,17 +205,22 @@ module V1
 
         if current_user.update(
           password: change_password_params[:password],
-          password_confirmation: change_password_params[:password_confirmation]
+          password_confirmation:
+            change_password_params[:password_confirmation]
         )
-          Rails.logger.info("ðŸ”‘ [AUTH] password updated for user_id=#{current_user&.id}")
+          Rails.logger.info(
+            "[AUTH] password updated user_id=#{current_user.id}"
+          )
 
           render json: {
             ok: true,
             message: "Your password has been updated successfully"
           }
         else
-          Rails.logger.info(
-            "ðŸ”‘ [AUTH] password update validation failed for user_id=#{current_user&.id}: #{current_user.errors.full_messages.join(', ')}"
+          debug_log(
+            "password update validation failed",
+            user_id: current_user&.id,
+            error_count: current_user.errors.count
           )
 
           render json: {
@@ -152,26 +247,46 @@ module V1
           :timezone
         ).tap do |p|
           p[:email] = p[:email].to_s.downcase
-          p[:phone] = normalize_phone_for_signup(p[:phone]) if p[:phone].present?
+
+          if p[:phone].present?
+            p[:phone] = normalize_phone_for_signup(p[:phone])
+          end
         end
       end
 
       def login_params
-        params.require(:user).permit(:email, :password).tap do |p|
+        params.require(:user).permit(
+          :email,
+          :password
+        ).tap do |p|
           p[:email] = p[:email].to_s.downcase
         end
       end
 
       def change_password_params
         if params[:auth].present?
-          params.require(:auth).permit(:current_password, :password, :password_confirmation)
+          params.require(:auth).permit(
+            :current_password,
+            :password,
+            :password_confirmation
+          )
         else
-          params.permit(:current_password, :password, :password_confirmation)
+          params.permit(
+            :current_password,
+            :password,
+            :password_confirmation
+          )
         end
       end
 
       def jwt_for(user)
-        encode_jwt({ user_id: user.id, role: user.role }, exp: 30.days.from_now)
+        encode_jwt(
+          {
+            user_id: user.id,
+            role: user.role
+          },
+          exp: 30.days.from_now
+        )
       end
 
       def user_payload(user)
@@ -196,24 +311,39 @@ module V1
           last_seen_at: user.last_seen_at,
           phone_verified_at: user.phone_verified_at,
 
-          # âœ… Backend/Rails premium access for the mobile app gate
-          support_subscription_active: support_subscription_active_for(user),
-          support_calls_unlimited: call_usage[:support_calls_unlimited],
+          # Backend/Rails premium access for the mobile app gate
+          support_subscription_active:
+            support_subscription_active_for(user),
 
-          # âœ… Call usage fields for the mobile app settings menu
-          current_calls_this_month: call_usage[:current_calls_this_month],
-          monthly_call_limit: call_usage[:monthly_call_limit],
-          calls_left_this_month: call_usage[:calls_left_this_month],
+          support_calls_unlimited:
+            call_usage[:support_calls_unlimited],
 
-          # âœ… Extra debug-friendly fields
-          active_call_cycle_id: call_usage[:active_call_cycle_id],
-          call_cycle_start_at: call_usage[:call_cycle_start_at],
-          call_cycle_end_at: call_usage[:call_cycle_end_at]
+          # Call usage fields for the mobile app settings menu
+          current_calls_this_month:
+            call_usage[:current_calls_this_month],
+
+          monthly_call_limit:
+            call_usage[:monthly_call_limit],
+
+          calls_left_this_month:
+            call_usage[:calls_left_this_month],
+
+          # Extra debug-friendly fields
+          active_call_cycle_id:
+            call_usage[:active_call_cycle_id],
+
+          call_cycle_start_at:
+            call_usage[:call_cycle_start_at],
+
+          call_cycle_end_at:
+            call_usage[:call_cycle_end_at]
         }
       end
 
       def phone_verification_verifier
-        Rails.application.message_verifier("phone_verification")
+        Rails.application.message_verifier(
+          "phone_verification"
+        )
       end
 
       def valid_phone_verification_token?(token:, phone:)
@@ -224,9 +354,14 @@ module V1
 
         return false unless data.is_a?(Hash)
 
-        token_phone = data[:phone] || data["phone"]
-        token_purpose = data[:purpose] || data["purpose"]
-        token_exp = data[:exp] || data["exp"]
+        token_phone =
+          data[:phone] || data["phone"]
+
+        token_purpose =
+          data[:purpose] || data["purpose"]
+
+        token_exp =
+          data[:exp] || data["exp"]
 
         return false unless token_purpose.to_s == "phone_verification"
         return false unless token_phone.to_s == phone.to_s
@@ -236,13 +371,21 @@ module V1
       rescue ActiveSupport::MessageVerifier::InvalidSignature
         false
       rescue => e
-        Rails.logger.error("âŒ [AUTH] phone verification token check failed: #{e.class} - #{e.message}")
+        Rails.logger.error(
+          "[AUTH] phone verification token check failed: " \
+          "#{e.class} - #{e.message}"
+        )
+
         false
       end
 
       def normalize_phone_for_signup(value)
         digits = value.to_s.gsub(/\D/, "")
-        digits = digits[1..] if digits.length == 11 && digits.start_with?("1")
+
+        if digits.length == 11 && digits.start_with?("1")
+          digits = digits[1..]
+        end
+
         return value if digits.length != 10
 
         "+1#{digits}"
@@ -258,16 +401,22 @@ module V1
           false
         end
       rescue => e
-        Rails.logger.error("âŒ [AUTH] support_subscription_active_for failed user_id=#{user&.id}: #{e.class} - #{e.message}")
+        Rails.logger.error(
+          "[AUTH] support_subscription_active_for failed " \
+          "user_id=#{user&.id}: #{e.class} - #{e.message}"
+        )
+
         false
       end
 
       def call_usage_payload_for(user)
         return default_call_usage_payload unless user
 
-        active_cycle = active_support_call_cycle_for(user)
+        active_cycle =
+          active_support_call_cycle_for(user)
 
-        unlimited = support_calls_unlimited_for(user)
+        unlimited =
+          support_calls_unlimited_for(user)
 
         calls_allowed =
           if unlimited
@@ -285,13 +434,18 @@ module V1
             0
           end
 
-        calls_left = [calls_allowed - calls_used, 0].max
+        calls_left =
+          [calls_allowed - calls_used, 0].max
 
-        if ENV["DEBUG_AUTH_USAGE"] == "true"
-          Rails.logger.info(
-            "ðŸ“ž [AUTH] call usage payload user_id=#{user.id} cycle_id=#{active_cycle&.id} calls_used=#{calls_used} calls_allowed=#{calls_allowed} calls_left=#{calls_left}"
-          )
-        end
+        debug_log(
+          "call usage payload",
+          user_id: user.id,
+          cycle_id: active_cycle&.id,
+          calls_used: calls_used,
+          calls_allowed: calls_allowed,
+          calls_left: calls_left,
+          unlimited: unlimited
+        )
 
         {
           current_calls_this_month: calls_used,
@@ -303,7 +457,11 @@ module V1
           call_cycle_end_at: active_cycle&.cycle_end_at
         }
       rescue => e
-        Rails.logger.error("âŒ [AUTH] call_usage_payload_for failed user_id=#{user&.id}: #{e.class} - #{e.message}")
+        Rails.logger.error(
+          "[AUTH] call_usage_payload_for failed " \
+          "user_id=#{user&.id}: #{e.class} - #{e.message}"
+        )
+
         default_call_usage_payload
       end
 
@@ -312,11 +470,19 @@ module V1
 
         SupportCallCycle
           .where(user_id: user.id)
-          .where("cycle_start_at <= ? AND cycle_end_at >= ?", Time.current, Time.current)
+          .where(
+            "cycle_start_at <= ? AND cycle_end_at >= ?",
+            Time.current,
+            Time.current
+          )
           .order(cycle_start_at: :desc)
           .first
       rescue => e
-        Rails.logger.error("âŒ [AUTH] active_support_call_cycle_for failed user_id=#{user&.id}: #{e.class} - #{e.message}")
+        Rails.logger.error(
+          "[AUTH] active_support_call_cycle_for failed " \
+          "user_id=#{user&.id}: #{e.class} - #{e.message}"
+        )
+
         nil
       end
 
@@ -334,15 +500,40 @@ module V1
 
       def support_calls_unlimited_for(user)
         return false unless user
-        return user.support_calls_unlimited? if user.respond_to?(:support_calls_unlimited?)
 
-        admin_user?(user) || support_subscription_active_for(user)
+        if user.respond_to?(:support_calls_unlimited?)
+          return user.support_calls_unlimited?
+        end
+
+        admin_user?(user) ||
+          support_subscription_active_for(user)
+      rescue => e
+        Rails.logger.error(
+          "[AUTH] support_calls_unlimited_for failed " \
+          "user_id=#{user&.id}: #{e.class} - #{e.message}"
+        )
+
+        false
       end
 
       def admin_user?(user)
         user.role.to_s == "admin" ||
           user.role.to_s == "super_admin" ||
           (user.respond_to?(:admin?) && user.admin?)
+      end
+
+      def debug_log(message, data = {})
+        return unless DEBUG_LOGGING
+
+        if data.present?
+          Rails.logger.info(
+            "[AUTH] #{message} #{data.inspect}"
+          )
+        else
+          Rails.logger.info(
+            "[AUTH] #{message}"
+          )
+        end
       end
     end
   end

@@ -1,5 +1,7 @@
 module Ringcentral
   class ProcessInboundCallEvent
+    DEBUG_LOGGING = false
+
     ACTIONABLE_STATUSES = ["Setup", "Proceeding"].freeze
 
     # Calls placed TO these destination numbers bypass all app-user,
@@ -42,20 +44,28 @@ module Ringcentral
       end
 
       return skip!("not_inbound") unless event.direction == "Inbound"
-      return skip!("not_actionable_status") unless ACTIONABLE_STATUSES.include?(event.status)
-      return skip!("missing_telephony_session_id") if event.telephony_session_id.blank?
-      return skip!("missing_party_id") if event.party_id.blank?
-      return skip!("missing_caller_phone") if event.caller_phone.blank?
+
+      return skip!("not_actionable_status") unless
+        ACTIONABLE_STATUSES.include?(event.status)
+
+      return skip!("missing_telephony_session_id") if
+        event.telephony_session_id.blank?
+
+      return skip!("missing_party_id") if
+        event.party_id.blank?
+
+      return skip!("missing_caller_phone") if
+        event.caller_phone.blank?
 
       # RingCentral creates a new inbound leg after we blind-transfer the
       # customer's call to Allo. That leg is already at the final destination,
       # so never try to forward it to Allo again.
       if normalize_phone(event.to_phone) == "+13233002055"
-        Rails.logger.info(
-          "[RingCentral Processor] skipping already-forwarded Allo leg " \
-          "event_id=#{event.id} " \
-          "caller_phone=#{event.caller_phone} " \
-          "to_phone=#{event.to_phone}"
+        debug_log(
+          "skipping already-forwarded Allo leg",
+          event_id: event.id,
+          caller_phone_present: event.caller_phone.present?,
+          to_phone_present: event.to_phone.present?
         )
 
         return skip!("already_forwarded_to_allo")
@@ -69,22 +79,26 @@ module Ringcentral
       # caller_phone = the person placing the call
       # to_phone     = the RingCentral number they called
       if always_allowed_destination?(event.to_phone)
-        Rails.logger.info(
-          "[RingCentral Processor] always-allowed destination bypass " \
-          "event_id=#{event.id} " \
-          "caller_phone=#{event.caller_phone} " \
-          "to_phone=#{event.to_phone} " \
-          "normalized_to_phone=#{normalize_phone(event.to_phone)}"
+        debug_log(
+          "always-allowed destination bypass",
+          event_id: event.id,
+          caller_phone_present: event.caller_phone.present?,
+          to_phone_present: event.to_phone.present?
         )
 
-        return passthrough_without_session!("always_allowed_destination")
+        return passthrough_without_session!(
+          "always_allowed_destination"
+        )
       end
 
       existing_session = find_existing_session
 
       if existing_session.present?
         update_existing_session_from_event!(existing_session)
-        return processed!("existing_session_updated")
+
+        return processed!(
+          "existing_session_updated"
+        )
       end
 
       user = find_user_by_phone(event.caller_phone)
@@ -97,28 +111,47 @@ module Ringcentral
       # by dialing the restricted support number directly.
       unless user.present?
         enforcement_result = enforce_blocked_call!
-        return blocked_without_session!("unknown_phone", enforcement_result)
+
+        return blocked_without_session!(
+          "unknown_phone",
+          enforcement_result
+        )
       end
 
       unless user.status == "active"
         enforcement_result = enforce_blocked_call!
-        return blocked_without_session!("inactive_user", enforcement_result)
+
+        return blocked_without_session!(
+          "inactive_user",
+          enforcement_result
+        )
       end
 
       unless user.phone_verified_at.present?
         enforcement_result = enforce_blocked_call!
-        return blocked_without_session!("phone_not_verified", enforcement_result)
+
+        return blocked_without_session!(
+          "phone_not_verified",
+          enforcement_result
+        )
       end
 
       cycle = current_call_cycle_for(user)
 
       unless cycle.present?
         enforcement_result = enforce_blocked_call!
-        return blocked_without_session!("no_current_call_cycle", enforcement_result)
+
+        return blocked_without_session!(
+          "no_current_call_cycle",
+          enforcement_result
+        )
       end
 
-      if !user.support_calls_unlimited? && cycle.calls_used >= cycle.calls_allowed
-        active_buffer_session = active_reconnect_buffer_session_for(user)
+      if !user.support_calls_unlimited? &&
+         cycle.calls_used >= cycle.calls_allowed
+
+        active_buffer_session =
+          active_reconnect_buffer_session_for(user)
 
         if active_buffer_session.present?
           forward_result = forward_allowed_call!
@@ -185,7 +218,10 @@ module Ringcentral
 
       if existing_session.present?
         update_existing_session_from_event!(existing_session)
-        return processed!("existing_session_updated_after_duplicate_create")
+
+        return processed!(
+          "existing_session_updated_after_duplicate_create"
+        )
       end
 
       handle_error(e)
@@ -199,20 +235,29 @@ module Ringcentral
 
     def always_allowed_destination?(phone)
       normalized_destination = normalize_phone(phone)
+
       return false if normalized_destination.blank?
 
-      always_allowed_destinations.include?(normalized_destination)
+      always_allowed_destinations.include?(
+        normalized_destination
+      )
     end
 
     def always_allowed_destinations
       @always_allowed_destinations ||= begin
         configured_numbers =
-          ENV.fetch("RINGCENTRAL_ALWAYS_ALLOWED_DESTINATIONS", "")
+          ENV.fetch(
+            "RINGCENTRAL_ALWAYS_ALLOWED_DESTINATIONS",
+            ""
+          )
              .split(",")
              .map(&:strip)
              .reject(&:blank?)
 
-        (DEFAULT_ALWAYS_ALLOWED_DESTINATIONS + configured_numbers)
+        (
+          DEFAULT_ALWAYS_ALLOWED_DESTINATIONS +
+          configured_numbers
+        )
           .map { |phone| normalize_phone(phone) }
           .reject(&:blank?)
           .uniq
@@ -229,11 +274,13 @@ module Ringcentral
     # +18002810692   -> +18002810692
     def normalize_phone(phone)
       digits = phone.to_s.gsub(/\D/, "")
+
       return nil if digits.blank?
 
       if digits.length == 10
         "+1#{digits}"
-      elsif digits.length == 11 && digits.start_with?("1")
+      elsif digits.length == 11 &&
+            digits.start_with?("1")
         "+#{digits}"
       else
         "+#{digits}"
@@ -283,12 +330,17 @@ module Ringcentral
     end
 
     def current_call_cycle_for(user)
-      user.current_support_call_cycle(Time.current)
+      user.current_support_call_cycle(
+        Time.current
+      )
     end
 
     def active_reconnect_buffer_session_for(user)
       user.support_call_sessions
-        .where("buffer_expires_at > ?", Time.current)
+        .where(
+          "buffer_expires_at > ?",
+          Time.current
+        )
         .order(buffer_expires_at: :desc)
         .first
     end
@@ -298,24 +350,28 @@ module Ringcentral
         ringcentral_status:
           event.status,
         caller_phone:
-          event.caller_phone.presence || session.caller_phone,
+          event.caller_phone.presence ||
+          session.caller_phone,
         to_phone:
-          event.to_phone.presence || session.to_phone,
+          event.to_phone.presence ||
+          session.to_phone,
         ringcentral_extension_id:
           event.extension_id.presence ||
-            session.ringcentral_extension_id,
+          session.ringcentral_extension_id,
         ringcentral_to_name:
           event.to_name.presence ||
-            session.ringcentral_to_name,
+          session.ringcentral_to_name,
         ringcentral_raw_payload:
           event.raw_payload.presence ||
-            session.ringcentral_raw_payload
+          session.ringcentral_raw_payload
       )
     end
 
     def handle_answered_event!
       if event.telephony_session_id.blank?
-        return skip!("answered_missing_telephony_session_id")
+        return skip!(
+          "answered_missing_telephony_session_id"
+        )
       end
 
       session =
@@ -324,20 +380,28 @@ module Ringcentral
             ringcentral_telephony_session_id:
               event.telephony_session_id
           )
-          .where(status: ANSWERABLE_SESSION_STATUSES)
+          .where(
+            status: ANSWERABLE_SESSION_STATUSES
+          )
           .order(created_at: :asc)
           .first
 
       unless session.present?
-        return skip!("answered_no_matching_allowed_session")
+        return skip!(
+          "answered_no_matching_allowed_session"
+        )
       end
 
       if session.blocked_reason.present?
-        return skip!("answered_matching_session_was_blocked")
+        return skip!(
+          "answered_matching_session_was_blocked"
+        )
       end
 
       if session.charged?
-        return skip!("answered_session_already_charged")
+        return skip!(
+          "answered_session_already_charged"
+        )
       end
 
       if session.answered_at.present?
@@ -345,35 +409,41 @@ module Ringcentral
           ringcentral_status: event.status
         )
 
-        Rails.logger.info(
-          "[RingCentral Processor] answered duplicate ignored " \
-          "event_id=#{event.id} " \
-          "session_id=#{session.id} " \
-          "user_id=#{session.user_id} " \
-          "answered_at=#{session.answered_at}"
+        debug_log(
+          "answered duplicate ignored",
+          event_id: event.id,
+          session_id: session.id,
+          user_id: session.user_id,
+          answered_at: session.answered_at
         )
 
-        return processed!("answered_already_marked")
+        return processed!(
+          "answered_already_marked"
+        )
       end
 
       session.mark_answered!(
         ringcentral_status: event.status
       )
 
-      Rails.logger.info(
-        "[RingCentral Processor] marked session answered without charging " \
-        "event_id=#{event.id} " \
-        "session_id=#{session.id} " \
-        "user_id=#{session.user_id} " \
-        "answered_at=#{session.answered_at}"
+      debug_log(
+        "marked session answered without charging",
+        event_id: event.id,
+        session_id: session.id,
+        user_id: session.user_id,
+        answered_at: session.answered_at
       )
 
-      processed!("answered_marked_pending_disconnect")
+      processed!(
+        "answered_marked_pending_disconnect"
+      )
     end
 
     def handle_disconnected_event!
       if event.telephony_session_id.blank?
-        return skip!("disconnected_missing_telephony_session_id")
+        return skip!(
+          "disconnected_missing_telephony_session_id"
+        )
       end
 
       session =
@@ -386,43 +456,50 @@ module Ringcentral
           .first
 
       unless session.present?
-        return skip!("disconnected_no_matching_session")
+        return skip!(
+          "disconnected_no_matching_session"
+        )
       end
 
       session.update!(
-        ended_at: session.ended_at || Time.current,
-        ringcentral_status: event.status
+        ended_at:
+          session.ended_at ||
+          Time.current,
+        ringcentral_status:
+          event.status
       )
 
       unless session.answered?
-        Rails.logger.info(
-          "[RingCentral Processor] disconnected unanswered session; " \
-          "no charge scheduled " \
-          "event_id=#{event.id} " \
-          "session_id=#{session.id}"
+        debug_log(
+          "disconnected unanswered session; no charge scheduled",
+          event_id: event.id,
+          session_id: session.id
         )
 
-        return processed!("disconnected_unanswered_no_charge")
+        return processed!(
+          "disconnected_unanswered_no_charge"
+        )
       end
 
       if session.charged?
-        Rails.logger.info(
-          "[RingCentral Processor] disconnected already charged session; " \
-          "no new charge scheduled " \
-          "event_id=#{event.id} " \
-          "session_id=#{session.id}"
+        debug_log(
+          "disconnected already charged session; no new charge scheduled",
+          event_id: event.id,
+          session_id: session.id
         )
 
-        return processed!("disconnected_already_charged")
+        return processed!(
+          "disconnected_already_charged"
+        )
       end
 
       if session.buffer_expires_at.present?
-        Rails.logger.info(
-          "[RingCentral Processor] disconnected duplicate ignored; " \
-          "reconnect buffer already exists " \
-          "event_id=#{event.id} " \
-          "session_id=#{session.id} " \
-          "buffer_expires_at=#{session.buffer_expires_at}"
+        debug_log(
+          "disconnected duplicate ignored; reconnect buffer already exists",
+          event_id: event.id,
+          session_id: session.id,
+          buffer_expires_at:
+            session.buffer_expires_at
         )
 
         return processed!(
@@ -436,12 +513,12 @@ module Ringcentral
 
       session.schedule_delayed_charge!
 
-      Rails.logger.info(
-        "[RingCentral Processor] answered call ended; " \
-        "delayed charge scheduled " \
-        "event_id=#{event.id} " \
-        "session_id=#{session.id} " \
-        "buffer_expires_at=#{session.buffer_expires_at}"
+      debug_log(
+        "answered call ended; delayed charge scheduled",
+        event_id: event.id,
+        session_id: session.id,
+        buffer_expires_at:
+          session.buffer_expires_at
       )
 
       Ringcentral::SyncBlockedCaller.call(
@@ -449,14 +526,23 @@ module Ringcentral
         Time.current
       )
 
-      processed!("disconnected_answered_delayed_charge_scheduled")
+      processed!(
+        "disconnected_answered_delayed_charge_scheduled"
+      )
     end
 
-    def create_allowed_passthrough_session!(user, cycle, forwarded: false)
+    def create_allowed_passthrough_session!(
+      user,
+      cycle,
+      forwarded: false
+    )
       SupportCallSession.create!(
         user: user,
         support_call_cycle: cycle,
-        status: forwarded ? "forwarded" : "allowed_passthrough",
+        status:
+          forwarded ?
+            "forwarded" :
+            "allowed_passthrough",
         started_at: Time.current,
         chargeable: false,
         ringcentral_telephony_session_id:
@@ -512,7 +598,11 @@ module Ringcentral
       )
     end
 
-    def create_blocked_session!(user, cycle, reason)
+    def create_blocked_session!(
+      user,
+      cycle,
+      reason
+    )
       SupportCallSession.create!(
         user: user,
         support_call_cycle: cycle,
@@ -540,23 +630,31 @@ module Ringcentral
     end
 
     def forward_allowed_call!
-      result = Ringcentral::ForwardCallParty.call(event)
+      result =
+        Ringcentral::ForwardCallParty.call(
+          event
+        )
 
-      Rails.logger.info(
-        "[RingCentral Processor] allowed-call forward result " \
-        "event_id=#{event.id} " \
-        "caller_phone=#{event.caller_phone} " \
-        "to_phone=#{event.to_phone} " \
-        "result=#{result.inspect}"
+      debug_log(
+        "allowed-call forward result",
+        event_id: event.id,
+        success: result_value(
+          result,
+          :success
+        )
       )
 
       result
     rescue StandardError => e
       Rails.logger.error(
         "[RingCentral Processor] allowed-call forward raised " \
-        "event_id=#{event.id} #{e.class}: #{e.message}"
+        "event_id=#{event.id} " \
+        "#{e.class}: #{e.message}"
       )
-      Rails.logger.error(e.backtrace.first(10).join("\n"))
+
+      Rails.logger.error(
+        e.backtrace.first(10).join("\n")
+      ) if e.backtrace.present?
 
       {
         success: false,
@@ -567,19 +665,27 @@ module Ringcentral
 
     def enforce_blocked_call!
       drop_result =
-        Ringcentral::DropCallSession.call(event)
+        Ringcentral::DropCallSession.call(
+          event
+        )
 
-      return drop_result if drop_result[:success]
+      return drop_result if
+        drop_result[:success]
 
-      Rails.logger.info(
-        "[RingCentral Processor] drop_call_session failed; " \
-        "trying reject_call_party " \
-        "event_id=#{event.id} " \
-        "drop_result=#{drop_result.inspect}"
+      debug_log(
+        "drop_call_session failed; trying reject_call_party",
+        event_id: event.id,
+        drop_success:
+          result_value(
+            drop_result,
+            :success
+          )
       )
 
       reject_result =
-        Ringcentral::RejectCallParty.call(event)
+        Ringcentral::RejectCallParty.call(
+          event
+        )
 
       {
         success: reject_result[:success],
@@ -594,15 +700,14 @@ module Ringcentral
       event.update!(
         processed: true,
         processed_at: Time.current,
-        processing_result: "passthrough_#{reason}"
+        processing_result:
+          "passthrough_#{reason}"
       )
 
-      Rails.logger.info(
-        "[RingCentral Processor] passthrough_without_session " \
-        "event_id=#{event.id} " \
-        "reason=#{reason} " \
-        "caller_phone=#{event.caller_phone} " \
-        "to_phone=#{event.to_phone}"
+      debug_log(
+        "passthrough_without_session",
+        event_id: event.id,
+        reason: reason
       )
 
       true
@@ -622,7 +727,10 @@ module Ringcentral
         end
 
       result =
-        ["blocked_#{reason}", suffix]
+        [
+          "blocked_#{reason}",
+          suffix
+        ]
           .compact
           .join("_")
 
@@ -632,13 +740,15 @@ module Ringcentral
         processing_result: result
       )
 
-      Rails.logger.info(
-        "[RingCentral Processor] blocked_without_session " \
-        "event_id=#{event.id} " \
-        "reason=#{reason} " \
-        "caller_phone=#{event.caller_phone} " \
-        "to_phone=#{event.to_phone} " \
-        "enforcement_result=#{enforcement_result.inspect}"
+      debug_log(
+        "blocked_without_session",
+        event_id: event.id,
+        reason: reason,
+        enforcement_success:
+          result_value(
+            enforcement_result,
+            :success
+          )
       )
 
       true
@@ -651,10 +761,10 @@ module Ringcentral
         processing_result: result
       )
 
-      Rails.logger.info(
-        "[RingCentral Processor] processed " \
-        "event_id=#{event.id} " \
-        "result=#{result}"
+      debug_log(
+        "processed",
+        event_id: event.id,
+        result: result
       )
 
       true
@@ -664,13 +774,14 @@ module Ringcentral
       event.update!(
         processed: true,
         processed_at: Time.current,
-        processing_result: "skipped_#{reason}"
+        processing_result:
+          "skipped_#{reason}"
       )
 
-      Rails.logger.info(
-        "[RingCentral Processor] skipped " \
-        "event_id=#{event.id} " \
-        "reason=#{reason}"
+      debug_log(
+        "skipped",
+        event_id: event.id,
+        reason: reason
       )
 
       false
@@ -685,7 +796,9 @@ module Ringcentral
 
       if error.backtrace.present?
         Rails.logger.error(
-          error.backtrace.first(10).join("\n")
+          error.backtrace
+               .first(10)
+               .join("\n")
         )
       end
 
@@ -697,6 +810,29 @@ module Ringcentral
       )
 
       false
+    end
+
+    def result_value(result, key)
+      return nil unless result.respond_to?(:[])
+
+      result[key] || result[key.to_s]
+    rescue
+      nil
+    end
+
+    def debug_log(message, data = {})
+      return unless DEBUG_LOGGING
+
+      if data.present?
+        Rails.logger.info(
+          "[RingCentral Processor] " \
+          "#{message} #{data.inspect}"
+        )
+      else
+        Rails.logger.info(
+          "[RingCentral Processor] #{message}"
+        )
+      end
     end
   end
 end

@@ -1,6 +1,9 @@
 # app/controllers/v1/support/text_messages_controller.rb
+
 class V1::Support::TextMessagesController < ApplicationController
   include JwtAuth
+
+  DEBUG_LOGGING = false
 
   before_action :authenticate_user!
   before_action :require_admin!
@@ -8,45 +11,56 @@ class V1::Support::TextMessagesController < ApplicationController
   def index
     thread = SupportTextThread.find(params[:text_thread_id])
 
-    Rails.logger.info(
-      "[TextMomAdminBadge] messages#index before read " \
-      "agent_id=#{current_user.id} " \
-      "role=#{current_user.role} " \
-      "thread_id=#{thread.id} " \
-      "thread_user_id=#{thread.user_id} " \
-      "user_unread=#{thread.user_unread.inspect} " \
-      "support_unread=#{thread.support_unread.inspect}"
+    debug_log(
+      "messages#index before read",
+      agent_id: current_user.id,
+      role: current_user.role,
+      thread_id: thread.id,
+      thread_user_id: thread.user_id,
+      user_unread: thread.user_unread,
+      support_unread: thread.support_unread
     )
 
     mark_thread_read_for_support!(thread)
 
     thread.reload
 
-    Rails.logger.info(
-      "[TextMomAdminBadge] messages#index after read " \
-      "agent_id=#{current_user.id} " \
-      "role=#{current_user.role} " \
-      "thread_id=#{thread.id} " \
-      "thread_user_id=#{thread.user_id} " \
-      "user_unread=#{thread.user_unread.inspect} " \
-      "support_unread=#{thread.support_unread.inspect}"
+    debug_log(
+      "messages#index after read",
+      agent_id: current_user.id,
+      role: current_user.role,
+      thread_id: thread.id,
+      thread_user_id: thread.user_id,
+      user_unread: thread.user_unread,
+      support_unread: thread.support_unread
     )
 
-    messages = thread.support_text_messages
-                     .chronological
-                     .includes(images_attachments: :blob)
+    messages =
+      thread.support_text_messages
+            .chronological
+            .includes(images_attachments: :blob)
 
     render json: {
       messages: messages.map { |message| serialize_message(message) },
       thread: serialize_thread_summary(thread)
     }, status: :ok
   rescue ActiveRecord::RecordNotFound
-    render json: { error: "Support thread not found." }, status: :not_found
+    render json: {
+      error: "Support thread not found."
+    }, status: :not_found
   rescue => e
-    Rails.logger.error("V1::Support::TextMessagesController#index failed: #{e.class} - #{e.message}")
-    Rails.logger.error(e.backtrace.first(10).join("\n")) if e.backtrace.present?
+    Rails.logger.error(
+      "V1::Support::TextMessagesController#index failed: " \
+      "#{e.class} - #{e.message}"
+    )
 
-    render json: { error: "Unable to load messages." }, status: :unprocessable_entity
+    Rails.logger.error(
+      e.backtrace.first(10).join("\n")
+    ) if e.backtrace.present?
+
+    render json: {
+      error: "Unable to load messages."
+    }, status: :unprocessable_entity
   end
 
   def create
@@ -55,10 +69,14 @@ class V1::Support::TextMessagesController < ApplicationController
     cleaned_body = params[:body].to_s.strip
 
     uploaded_images = params[:images]
-    uploaded_images = [uploaded_images].compact unless uploaded_images.is_a?(Array)
+    uploaded_images =
+      [uploaded_images].compact unless uploaded_images.is_a?(Array)
     uploaded_images = uploaded_images.compact
 
-    cleaned_image_signed_ids = Array(params[:image_signed_ids]).map(&:presence).compact
+    cleaned_image_signed_ids =
+      Array(params[:image_signed_ids])
+        .map(&:presence)
+        .compact
 
     admin_display_name =
       [current_user.first_name, current_user.last_name]
@@ -67,8 +85,12 @@ class V1::Support::TextMessagesController < ApplicationController
         .join(" ")
         .presence || current_user.email
 
-    if cleaned_body.blank? && cleaned_image_signed_ids.blank? && uploaded_images.blank?
-      return render json: { error: "Message content is required." }, status: :unprocessable_entity
+    if cleaned_body.blank? &&
+       cleaned_image_signed_ids.blank? &&
+       uploaded_images.blank?
+      return render json: {
+        error: "Message content is required."
+      }, status: :unprocessable_entity
     end
 
     message = thread.support_text_messages.new(
@@ -84,22 +106,40 @@ class V1::Support::TextMessagesController < ApplicationController
 
     message.save!(validate: false)
 
-    attach_signed_images!(message, cleaned_image_signed_ids) if cleaned_image_signed_ids.present?
-    attach_uploaded_images!(message, uploaded_images) if uploaded_images.present?
+    if cleaned_image_signed_ids.present?
+      attach_signed_images!(
+        message,
+        cleaned_image_signed_ids
+      )
+    end
+
+    if uploaded_images.present?
+      attach_uploaded_images!(
+        message,
+        uploaded_images
+      )
+    end
 
     message.reload
 
-    Rails.logger.info(
-      "Admin support message: post-attach message ##{message.id} " \
-      "body_present=#{message.body.present?} image_count=#{message.images.count}"
+    debug_log(
+      "post-attach message",
+      message_id: message.id,
+      body_present: message.body.present?,
+      image_count: message.images.count
     )
 
     verify_uploaded_blobs!(message)
 
     unless message.valid?
       errors = message.errors.full_messages.to_sentence
-      Rails.logger.error("Admin support message validation failed after attach: #{errors}")
+
+      Rails.logger.error(
+        "Admin support message validation failed after attach: #{errors}"
+      )
+
       cleanup_failed_message!(message)
+
       raise ActiveRecord::RecordInvalid.new(message)
     end
 
@@ -120,20 +160,25 @@ class V1::Support::TextMessagesController < ApplicationController
         last_support_message_at: now,
         user_unread: true,
         support_unread: false,
-        assigned_agent_id: thread.assigned_agent_id || current_user.id,
-        assigned_agent_name: thread.assigned_agent_name.presence || admin_display_name,
-        started_at: thread.started_at || now
+        assigned_agent_id:
+          thread.assigned_agent_id || current_user.id,
+        assigned_agent_name:
+          thread.assigned_agent_name.presence || admin_display_name,
+        started_at:
+          thread.started_at || now
       )
     end
 
-    Rails.logger.info(
-      "[TextMomAdminBadge] messages#create support sent " \
-      "agent_id=#{current_user.id} " \
-      "role=#{current_user.role} " \
-      "thread_id=#{thread.id} " \
-      "thread_user_id=#{thread.user_id} " \
-      "user_unread=#{thread.reload.user_unread.inspect} " \
-      "support_unread=#{thread.support_unread.inspect}"
+    thread.reload
+
+    debug_log(
+      "messages#create support sent",
+      agent_id: current_user.id,
+      role: current_user.role,
+      thread_id: thread.id,
+      thread_user_id: thread.user_id,
+      user_unread: thread.user_unread,
+      support_unread: thread.support_unread
     )
 
     SupportTextNotificationService.notify_new_message!(message)
@@ -144,36 +189,71 @@ class V1::Support::TextMessagesController < ApplicationController
       thread: serialize_thread_summary(thread.reload)
     }, status: :created
   rescue ActiveRecord::RecordNotFound
-    render json: { error: "Support thread not found." }, status: :not_found
+    render json: {
+      error: "Support thread not found."
+    }, status: :not_found
   rescue ActiveSupport::MessageVerifier::InvalidSignature
-    render json: { error: "One or more images were invalid or expired." }, status: :unprocessable_entity
+    render json: {
+      error: "One or more images were invalid or expired."
+    }, status: :unprocessable_entity
   rescue ActiveRecord::RecordInvalid => e
-    Rails.logger.error("V1::Support::TextMessagesController#create validation failed: #{e.class} - #{e.message}")
-    Rails.logger.error(e.backtrace.first(10).join("\n")) if e.backtrace.present?
+    Rails.logger.error(
+      "V1::Support::TextMessagesController#create validation failed: " \
+      "#{e.class} - #{e.message}"
+    )
+
+    Rails.logger.error(
+      e.backtrace.first(10).join("\n")
+    ) if e.backtrace.present?
 
     render json: {
-      error: e.record&.errors&.full_messages&.to_sentence.presence || "Unable to send message."
+      error:
+        e.record&.errors&.full_messages&.to_sentence.presence ||
+        "Unable to send message."
     }, status: :unprocessable_entity
   rescue ActiveRecord::RecordNotSaved => e
-    Rails.logger.error("V1::Support::TextMessagesController#create save failed: #{e.class} - #{e.message}")
-    Rails.logger.error(e.backtrace.first(10).join("\n")) if e.backtrace.present?
+    Rails.logger.error(
+      "V1::Support::TextMessagesController#create save failed: " \
+      "#{e.class} - #{e.message}"
+    )
 
-    render json: { error: "Unable to send message." }, status: :unprocessable_entity
+    Rails.logger.error(
+      e.backtrace.first(10).join("\n")
+    ) if e.backtrace.present?
+
+    render json: {
+      error: "Unable to send message."
+    }, status: :unprocessable_entity
   rescue => e
-    Rails.logger.error("V1::Support::TextMessagesController#create failed: #{e.class} - #{e.message}")
-    Rails.logger.error(e.backtrace.first(10).join("\n")) if e.backtrace.present?
+    Rails.logger.error(
+      "V1::Support::TextMessagesController#create failed: " \
+      "#{e.class} - #{e.message}"
+    )
 
-    cleanup_failed_message!(message) if defined?(message) && message.present? && message.persisted?
+    Rails.logger.error(
+      e.backtrace.first(10).join("\n")
+    ) if e.backtrace.present?
 
-    render json: { error: e.message.presence || "Unable to send message." }, status: :unprocessable_entity
+    if defined?(message) &&
+       message.present? &&
+       message.persisted?
+      cleanup_failed_message!(message)
+    end
+
+    render json: {
+      error: e.message.presence || "Unable to send message."
+    }, status: :unprocessable_entity
   end
 
   private
 
   def require_admin!
-    return if current_user&.role == "admin" || current_user&.role == "super_admin"
+    return if current_user&.role == "admin" ||
+              current_user&.role == "super_admin"
 
-    render json: { error: "Forbidden" }, status: :forbidden
+    render json: {
+      error: "Forbidden"
+    }, status: :forbidden
   end
 
   def mark_thread_read_for_support!(thread)
@@ -185,29 +265,36 @@ class V1::Support::TextMessagesController < ApplicationController
   def attach_signed_images!(message, signed_ids)
     signed_ids.each do |signed_id|
       blob = ActiveStorage::Blob.find_signed!(signed_id)
-      Rails.logger.info(
-        "Attaching signed blob ##{blob.id} key=#{blob.key} to admin message ##{message.id}"
+
+      debug_log(
+        "attaching signed image",
+        message_id: message.id,
+        blob_id: blob.id
       )
+
       message.images.attach(blob)
     end
   end
 
   def attach_uploaded_images!(message, files)
     files.each do |file|
-      Rails.logger.info(
-        "Attaching uploaded image to admin message ##{message.id} " \
-        "filename=#{file.original_filename} " \
-        "content_type=#{file.content_type} " \
-        "tempfile_path=#{file.tempfile.path}"
+      debug_log(
+        "attaching uploaded image",
+        message_id: message.id,
+        filename: file.original_filename,
+        content_type: file.content_type
       )
 
       message.images.attach(file)
 
       latest_blob = message.images.blobs.last
+
       if latest_blob.present?
-        Rails.logger.info(
-          "Admin support message attached blob ##{latest_blob.id} " \
-          "key=#{latest_blob.key} filename=#{latest_blob.filename}"
+        debug_log(
+          "uploaded image attached",
+          message_id: message.id,
+          blob_id: latest_blob.id,
+          filename: latest_blob.filename.to_s
         )
       end
     end
@@ -219,9 +306,11 @@ class V1::Support::TextMessagesController < ApplicationController
     message.images.blobs.each do |blob|
       exists = blob.service.exist?(blob.key)
 
-      Rails.logger.info(
-        "Admin support message blob check " \
-        "id=#{blob.id} key=#{blob.key} exists=#{exists}"
+      debug_log(
+        "blob check",
+        message_id: message.id,
+        blob_id: blob.id,
+        exists: exists
       )
 
       missing_blob_ids << blob.id unless exists
@@ -230,11 +319,15 @@ class V1::Support::TextMessagesController < ApplicationController
     return if missing_blob_ids.empty?
 
     Rails.logger.error(
-      "Admin support message missing uploaded blobs for message ##{message.id}: #{missing_blob_ids.join(', ')}"
+      "Admin support message missing uploaded blobs " \
+      "for message ##{message.id}: " \
+      "#{missing_blob_ids.join(', ')}"
     )
 
     cleanup_failed_message!(message)
-    raise StandardError, "One or more uploaded images failed to persist to storage."
+
+    raise StandardError,
+          "One or more uploaded images failed to persist to storage."
   end
 
   def cleanup_failed_message!(message)
@@ -242,7 +335,9 @@ class V1::Support::TextMessagesController < ApplicationController
       message.images.purge
     rescue => purge_error
       Rails.logger.error(
-        "Admin support message purge failed for message ##{message.id}: #{purge_error.class} - #{purge_error.message}"
+        "Admin support message purge failed " \
+        "for message ##{message.id}: " \
+        "#{purge_error.class} - #{purge_error.message}"
       )
     end
 
@@ -250,7 +345,9 @@ class V1::Support::TextMessagesController < ApplicationController
       message.destroy!
     rescue => destroy_error
       Rails.logger.error(
-        "Admin support message destroy failed for message ##{message.id}: #{destroy_error.class} - #{destroy_error.message}"
+        "Admin support message destroy failed " \
+        "for message ##{message.id}: " \
+        "#{destroy_error.class} - #{destroy_error.message}"
       )
     end
   end
@@ -274,7 +371,11 @@ class V1::Support::TextMessagesController < ApplicationController
           filename: image.filename.to_s,
           content_type: image.content_type,
           byte_size: image.byte_size,
-          url: Rails.application.routes.url_helpers.rails_blob_url(image, host: request.base_url)
+          url:
+            Rails.application.routes.url_helpers.rails_blob_url(
+              image,
+              host: request.base_url
+            )
         }
       end,
       created_at: message.created_at
@@ -288,7 +389,8 @@ class V1::Support::TextMessagesController < ApplicationController
       priority: thread.priority,
       support_unread: thread.support_unread == true,
       user_unread: thread.user_unread == true,
-      text_mom_unread_count: thread.support_unread == true ? 1 : 0,
+      text_mom_unread_count:
+        thread.support_unread == true ? 1 : 0,
       assigned_agent_id: thread.assigned_agent_id,
       assigned_agent_name: thread.assigned_agent_name,
       started_at: thread.started_at,
@@ -297,5 +399,19 @@ class V1::Support::TextMessagesController < ApplicationController
       last_support_message_at: thread.last_support_message_at,
       support_identity_snapshot: thread.support_identity_snapshot
     }
+  end
+
+  def debug_log(message, data = {})
+    return unless DEBUG_LOGGING
+
+    if data.present?
+      Rails.logger.info(
+        "[TextMomAdminBadge] #{message} #{data.inspect}"
+      )
+    else
+      Rails.logger.info(
+        "[TextMomAdminBadge] #{message}"
+      )
+    end
   end
 end

@@ -7,6 +7,7 @@ require "uri"
 
 module AskMom
   class PublicResponder
+    DEBUG_LOGGING = false
     def initialize(text:, image_urls: [], on_summary_delta: nil)
       @text = text.to_s
       @image_urls = Array(image_urls).compact
@@ -90,9 +91,13 @@ module AskMom
     def perf_log(stage, started_at)
       elapsed_ms = (perf_now - started_at) * 1000.0
 
-      Rails.logger.info(
-        "[PUBLIC_RESPONDER_PERF] #{stage}=#{format('%.1f', elapsed_ms)}ms"
-      )
+      if DEBUG_LOGGING
+        Rails.logger.info(
+          "[PUBLIC_RESPONDER_PERF] #{stage}=#{format('%.1f', elapsed_ms)}ms"
+        )
+      end
+
+      elapsed_ms
     end
 
     # ============================================================

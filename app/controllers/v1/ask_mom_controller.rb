@@ -8,6 +8,8 @@ module V1
     include JwtAuth
     include Rails.application.routes.url_helpers
 
+    DEBUG_LOGGING = false
+
     before_action :authenticate_user!
 
     def create
@@ -20,8 +22,13 @@ module V1
       text = extract_text_param(params)
       stream_id = normalized_stream_id(params[:stream_id])
 
-      Rails.logger.info(
-        "[AskMomController] create: user_id=#{current_user.id} text_len=#{text.to_s.length} images=#{uploaded_images.length} content_type_hint=#{request.content_type} stream_id=#{stream_id.presence || "none"}"
+      debug_log(
+        "create",
+        user_id: current_user.id,
+        text_len: text.to_s.length,
+        images: uploaded_images.length,
+        content_type_hint: request.content_type,
+        stream_id_present: stream_id.present?
       )
 
       if text.blank? && uploaded_images.empty?
@@ -169,8 +176,12 @@ module V1
       end
       perf_log("user_message_save", stage_started_at)
 
-      Rails.logger.info(
-        "[AskMomController] stored user_message id=#{user_message.id} content_type=#{user_message.content_type} images_attached=#{user_message.images.attached? ? user_message.images.size : 0} tier=#{tier}"
+      debug_log(
+        "stored user_message",
+        user_message_id: user_message.id,
+        content_type: user_message.content_type,
+        images_attached: user_message.images.attached? ? user_message.images.size : 0,
+        tier: tier
       )
 
       # ============================================================
@@ -563,8 +574,22 @@ module V1
 
     def perf_log(label, started_at)
       elapsed_ms = ((perf_now - started_at) * 1000.0).round(1)
-      Rails.logger.info("[ASK_MOM_PERF] #{label}=#{elapsed_ms}ms")
+
+      if DEBUG_LOGGING
+        Rails.logger.info("[ASK_MOM_PERF] #{label}=#{elapsed_ms}ms")
+      end
+
       elapsed_ms
+    end
+
+    def debug_log(message, data = {})
+      return unless DEBUG_LOGGING
+
+      if data.present?
+        Rails.logger.info("[AskMomController] #{message} #{data.inspect}")
+      else
+        Rails.logger.info("[AskMomController] #{message}")
+      end
     end
 
     # ----------------------------
@@ -944,10 +969,12 @@ module V1
 
       image_urls = image_urls_for(user_message)
 
-      Rails.logger.info("[AskMomController] LLM: model=#{model} ctx_chars=#{ctx.length} sending_images=#{image_urls.length}")
-      image_urls.each_with_index do |u, i|
-        Rails.logger.info("[AskMomController] LLM image_url[#{i}]=#{u[0, 140]}...")
-      end
+      debug_log(
+        "LLM request",
+        model: model,
+        ctx_chars: ctx.length,
+        sending_images: image_urls.length
+      )
 
       content_parts = []
       content_parts << {

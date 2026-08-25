@@ -4,12 +4,18 @@ require "ringcentral"
 
 module Ringcentral
   class ForwardCallParty
+    DEBUG_LOGGING = false
+
     def self.call(event, destination_phone: nil)
-      new(event, destination_phone: destination_phone).call
+      new(
+        event,
+        destination_phone: destination_phone
+      ).call
     end
 
     def initialize(event, destination_phone: nil)
       @event = event
+
       @destination_phone =
         normalize_phone(
           destination_phone.presence ||
@@ -18,22 +24,29 @@ module Ringcentral
     end
 
     def call
-      return failure!("missing_telephony_session_id") if event.telephony_session_id.blank?
-      return failure!("missing_party_id") if event.party_id.blank?
-      return failure!("missing_destination_phone") if destination_phone.blank?
-
-      unless ["Setup", "Proceeding"].include?(event.status)
-        return failure!("call_not_forwardable_status_#{event.status}")
+      if event.telephony_session_id.blank?
+        return failure!("missing_telephony_session_id")
       end
 
-      Rails.logger.info(
-        "[RingCentral Forward] Starting " \
-        "event_id=#{event.id} " \
-        "telephony_session_id=#{event.telephony_session_id} " \
-        "party_id=#{event.party_id} " \
-        "caller_phone=#{event.caller_phone} " \
-        "to_phone=#{event.to_phone} " \
-        "destination_phone=#{destination_phone}"
+      return failure!("missing_party_id") if event.party_id.blank?
+
+      if destination_phone.blank?
+        return failure!("missing_destination_phone")
+      end
+
+      unless ["Setup", "Proceeding"].include?(event.status)
+        return failure!(
+          "call_not_forwardable_status_#{event.status}"
+        )
+      end
+
+      debug_log(
+        "starting",
+        event_id: event.id,
+        caller_phone_present: event.caller_phone.present?,
+        to_phone_present: event.to_phone.present?,
+        destination_phone_present: destination_phone.present?,
+        status: event.status
       )
 
       rc = RingCentral.new(
@@ -46,7 +59,8 @@ module Ringcentral
 
       path =
         "/restapi/v1.0/account/~/telephony/sessions/" \
-        "#{event.telephony_session_id}/parties/#{event.party_id}/forward"
+        "#{event.telephony_session_id}/parties/" \
+        "#{event.party_id}/forward"
 
       response = rc.post(
         path,
@@ -55,11 +69,9 @@ module Ringcentral
         }
       )
 
-      Rails.logger.info(
-        "[RingCentral Forward] Success " \
-        "event_id=#{event.id} " \
-        "destination_phone=#{destination_phone} " \
-        "response=#{response.body.inspect}"
+      debug_log(
+        "success",
+        event_id: event.id
       )
 
       {
@@ -70,12 +82,12 @@ module Ringcentral
     rescue StandardError => e
       Rails.logger.error(
         "[RingCentral Forward] FAILED " \
-        "event_id=#{event.id} " \
-        "destination_phone=#{destination_phone.inspect} " \
-        "#{e.class}: #{e.message}"
+        "event_id=#{event.id} #{e.class}: #{e.message}"
       )
 
-      Rails.logger.error(e.backtrace.first(10).join("\n"))
+      Rails.logger.error(
+        e.backtrace.first(10).join("\n")
+      ) if e.backtrace.present?
 
       {
         success: false,
@@ -107,9 +119,7 @@ module Ringcentral
     def failure!(reason)
       Rails.logger.error(
         "[RingCentral Forward] Cannot forward call " \
-        "event_id=#{event.id} " \
-        "destination_phone=#{destination_phone.inspect} " \
-        "reason=#{reason}"
+        "event_id=#{event.id} reason=#{reason}"
       )
 
       {
@@ -118,6 +128,14 @@ module Ringcentral
         error_class: "ValidationError",
         error_message: reason
       }
+    end
+
+    def debug_log(message, data = {})
+      return unless DEBUG_LOGGING
+
+      Rails.logger.info(
+        "[RingCentral Forward] #{message} #{data.inspect}"
+      )
     end
   end
 end

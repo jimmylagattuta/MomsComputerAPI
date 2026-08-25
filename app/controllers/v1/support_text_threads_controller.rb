@@ -1,7 +1,10 @@
 # app/controllers/v1/support_text_threads_controller.rb
+
 class V1::SupportTextThreadsController < ApplicationController
   include JwtAuth
   include Rails.application.routes.url_helpers
+
+  DEBUG_LOGGING = false
 
   before_action :authenticate_user!
 
@@ -10,15 +13,15 @@ class V1::SupportTextThreadsController < ApplicationController
     serialized_thread = serialize_thread(thread)
     unread_count = unread_count_for_current_user(thread)
 
-    Rails.logger.info(
-      "[TextMomBadge] current " \
-      "user_id=#{current_user.id} " \
-      "role=#{current_user.role} " \
-      "thread_id=#{thread.id} " \
-      "thread_user_id=#{thread.user_id} " \
-      "user_unread=#{thread.user_unread.inspect} " \
-      "support_unread=#{thread.support_unread.inspect} " \
-      "count=#{unread_count}"
+    debug_log(
+      "current",
+      user_id: current_user.id,
+      role: current_user.role,
+      thread_id: thread.id,
+      thread_user_id: thread.user_id,
+      user_unread: thread.user_unread,
+      support_unread: thread.support_unread,
+      count: unread_count
     )
 
     render json: {
@@ -32,15 +35,15 @@ class V1::SupportTextThreadsController < ApplicationController
     serialized_thread = serialize_thread(thread)
     unread_count = unread_count_for_current_user(thread)
 
-    Rails.logger.info(
-      "[TextMomBadge] create " \
-      "user_id=#{current_user.id} " \
-      "role=#{current_user.role} " \
-      "thread_id=#{thread.id} " \
-      "thread_user_id=#{thread.user_id} " \
-      "user_unread=#{thread.user_unread.inspect} " \
-      "support_unread=#{thread.support_unread.inspect} " \
-      "count=#{unread_count}"
+    debug_log(
+      "create",
+      user_id: current_user.id,
+      role: current_user.role,
+      thread_id: thread.id,
+      thread_user_id: thread.user_id,
+      user_unread: thread.user_unread,
+      support_unread: thread.support_unread,
+      count: unread_count
     )
 
     render json: {
@@ -73,10 +76,27 @@ class V1::SupportTextThreadsController < ApplicationController
     end
 
     threads =
-      scope.order(Arel.sql("COALESCE(support_text_threads.last_message_at, support_text_threads.created_at) DESC"))
-           .limit(limit)
+      scope.order(
+        Arel.sql(
+          "COALESCE(
+            support_text_threads.last_message_at,
+            support_text_threads.created_at
+          ) DESC"
+        )
+      ).limit(limit)
 
-    render json: threads.map { |thread| serialize_thread_with_current_user_count(thread) }, status: :ok
+    debug_log(
+      "index",
+      user_id: current_user.id,
+      role: current_user.role,
+      query_present: q.present?,
+      limit: limit,
+      result_count: threads.length
+    )
+
+    render json: threads.map { |thread|
+      serialize_thread_with_current_user_count(thread)
+    }, status: :ok
   end
 
   def show
@@ -92,19 +112,24 @@ class V1::SupportTextThreadsController < ApplicationController
 
     thread.reload
 
-    Rails.logger.info(
-      "[TextMomBadge] show/read " \
-      "user_id=#{current_user.id} " \
-      "role=#{current_user.role} " \
-      "thread_id=#{thread.id} " \
-      "thread_user_id=#{thread.user_id} " \
-      "user_unread=#{thread.user_unread.inspect} " \
-      "support_unread=#{thread.support_unread.inspect} " \
-      "count=#{unread_count_for_current_user(thread)}"
+    unread_count = unread_count_for_current_user(thread)
+
+    debug_log(
+      "show/read",
+      user_id: current_user.id,
+      role: current_user.role,
+      thread_id: thread.id,
+      thread_user_id: thread.user_id,
+      user_unread: thread.user_unread,
+      support_unread: thread.support_unread,
+      count: unread_count,
+      message_count: messages.length
     )
 
     render json: {
-      thread: serialize_thread_with_current_user_count(thread),
+      thread: serialize_thread(thread).merge(
+        text_mom_unread_count: unread_count
+      ),
       messages: messages.map { |message| serialize_message(message) }
     }, status: :ok
   end
@@ -152,15 +177,28 @@ class V1::SupportTextThreadsController < ApplicationController
       return unless thread.support_unread == true
 
       thread.update!(support_unread: false)
+
+      debug_log(
+        "marked support read",
+        user_id: current_user.id,
+        thread_id: thread.id
+      )
     else
       return unless thread.user_unread == true
 
       thread.update!(user_unread: false)
+
+      debug_log(
+        "marked user read",
+        user_id: current_user.id,
+        thread_id: thread.id
+      )
     end
   end
 
   def support_user?
-    current_user.role == "admin" || current_user.role == "super_admin"
+    current_user.role == "admin" ||
+      current_user.role == "super_admin"
   end
 
   def serialize_message(message)
@@ -202,5 +240,19 @@ class V1::SupportTextThreadsController < ApplicationController
 
   def sanitize_sql_like(string)
     string.to_s.gsub(/[\\%_]/) { |char| "\\#{char}" }
+  end
+
+  def debug_log(message, data = {})
+    return unless DEBUG_LOGGING
+
+    if data.present?
+      Rails.logger.info(
+        "[TextMomBadge] #{message} #{data.inspect}"
+      )
+    else
+      Rails.logger.info(
+        "[TextMomBadge] #{message}"
+      )
+    end
   end
 end

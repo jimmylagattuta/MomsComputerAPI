@@ -1,6 +1,9 @@
 # app/controllers/v1/support/text_threads_controller.rb
+
 class V1::Support::TextThreadsController < ApplicationController
   include JwtAuth
+
+  DEBUG_LOGGING = false
 
   before_action :authenticate_user!
   before_action :require_support_agent!
@@ -8,22 +11,26 @@ class V1::Support::TextThreadsController < ApplicationController
   def index
     threads = SupportTextThread.open_threads.order(last_message_at: :desc)
 
-    Rails.logger.info(
-      "[TextMomAdminBadge] index " \
-      "agent_id=#{current_user.id} " \
-      "role=#{current_user.role} " \
-      "thread_count=#{threads.size}"
+    debug_log(
+      "index",
+      agent_id: current_user.id,
+      role: current_user.role,
+      thread_count: threads.size
     )
 
     serialized_threads = threads.map { |thread| serialize_thread(thread) }
-    total_unread_count = serialized_threads.sum { |thread| thread[:text_mom_unread_count].to_i }
 
-    Rails.logger.info(
-      "[TextMomAdminBadge] index count " \
-      "agent_id=#{current_user.id} " \
-      "role=#{current_user.role} " \
-      "thread_count=#{serialized_threads.size} " \
-      "text_mom_unread_count=#{total_unread_count}"
+    total_unread_count =
+      serialized_threads.sum do |thread|
+        thread[:text_mom_unread_count].to_i
+      end
+
+    debug_log(
+      "index count",
+      agent_id: current_user.id,
+      role: current_user.role,
+      thread_count: serialized_threads.size,
+      text_mom_unread_count: total_unread_count
     )
 
     render json: {
@@ -35,29 +42,29 @@ class V1::Support::TextThreadsController < ApplicationController
   def show
     thread = SupportTextThread.find(params[:id])
 
-    Rails.logger.info(
-      "[TextMomAdminBadge] show before read " \
-      "agent_id=#{current_user.id} " \
-      "role=#{current_user.role} " \
-      "thread_id=#{thread.id} " \
-      "thread_user_id=#{thread.user_id} " \
-      "user_unread=#{thread.user_unread.inspect} " \
-      "support_unread=#{thread.support_unread.inspect}"
+    debug_log(
+      "show before read",
+      agent_id: current_user.id,
+      role: current_user.role,
+      thread_id: thread.id,
+      thread_user_id: thread.user_id,
+      user_unread: thread.user_unread,
+      support_unread: thread.support_unread
     )
 
     mark_thread_read_for_support!(thread)
 
     thread.reload
 
-    Rails.logger.info(
-      "[TextMomAdminBadge] show after read " \
-      "agent_id=#{current_user.id} " \
-      "role=#{current_user.role} " \
-      "thread_id=#{thread.id} " \
-      "thread_user_id=#{thread.user_id} " \
-      "user_unread=#{thread.user_unread.inspect} " \
-      "support_unread=#{thread.support_unread.inspect} " \
-      "count=#{support_unread_count(thread)}"
+    debug_log(
+      "show after read",
+      agent_id: current_user.id,
+      role: current_user.role,
+      thread_id: thread.id,
+      thread_user_id: thread.user_id,
+      user_unread: thread.user_unread,
+      support_unread: thread.support_unread,
+      count: support_unread_count(thread)
     )
 
     render json: {
@@ -75,12 +82,12 @@ class V1::Support::TextThreadsController < ApplicationController
 
     thread.update!(updates) if updates.any?
 
-    Rails.logger.info(
-      "[TextMomAdminBadge] update " \
-      "agent_id=#{current_user.id} " \
-      "role=#{current_user.role} " \
-      "thread_id=#{thread.id} " \
-      "updates=#{updates.keys.join(",")}"
+    debug_log(
+      "update",
+      agent_id: current_user.id,
+      role: current_user.role,
+      thread_id: thread.id,
+      updates: updates.keys
     )
 
     render json: {
@@ -97,11 +104,11 @@ class V1::Support::TextThreadsController < ApplicationController
       assigned_agent_name: support_agent_display_name
     )
 
-    Rails.logger.info(
-      "[TextMomAdminBadge] assign " \
-      "agent_id=#{current_user.id} " \
-      "role=#{current_user.role} " \
-      "thread_id=#{thread.id}"
+    debug_log(
+      "assign",
+      agent_id: current_user.id,
+      role: current_user.role,
+      thread_id: thread.id
     )
 
     render json: {
@@ -114,11 +121,11 @@ class V1::Support::TextThreadsController < ApplicationController
     thread = SupportTextThread.find(params[:id])
     thread.close!
 
-    Rails.logger.info(
-      "[TextMomAdminBadge] close " \
-      "agent_id=#{current_user.id} " \
-      "role=#{current_user.role} " \
-      "thread_id=#{thread.id}"
+    debug_log(
+      "close",
+      agent_id: current_user.id,
+      role: current_user.role,
+      thread_id: thread.id
     )
 
     render json: {
@@ -131,11 +138,11 @@ class V1::Support::TextThreadsController < ApplicationController
     thread = SupportTextThread.find(params[:id])
     thread.block!
 
-    Rails.logger.info(
-      "[TextMomAdminBadge] block " \
-      "agent_id=#{current_user.id} " \
-      "role=#{current_user.role} " \
-      "thread_id=#{thread.id}"
+    debug_log(
+      "block",
+      agent_id: current_user.id,
+      role: current_user.role,
+      thread_id: thread.id
     )
 
     render json: {
@@ -151,14 +158,23 @@ class V1::Support::TextThreadsController < ApplicationController
   end
 
   def support_agent?
-    current_user&.role == "admin" || current_user&.role == "super_admin" || current_user&.admin?
+    current_user&.role == "admin" ||
+      current_user&.role == "super_admin" ||
+      current_user&.admin?
   end
 
   def support_agent_display_name
     if current_user.respond_to?(:name) && current_user.name.present?
       current_user.name
-    elsif [current_user.first_name, current_user.last_name].compact.join(" ").strip.present?
-      [current_user.first_name, current_user.last_name].compact.join(" ").strip
+    elsif [current_user.first_name, current_user.last_name]
+          .compact
+          .join(" ")
+          .strip
+          .present?
+      [current_user.first_name, current_user.last_name]
+        .compact
+        .join(" ")
+        .strip
     else
       current_user.email
     end
@@ -175,7 +191,10 @@ class V1::Support::TextThreadsController < ApplicationController
   end
 
   def total_support_unread_count
-    SupportTextThread.open_threads.where(support_unread: true).count
+    SupportTextThread
+      .open_threads
+      .where(support_unread: true)
+      .count
   end
 
   def serialize_thread(thread)
@@ -194,5 +213,19 @@ class V1::Support::TextThreadsController < ApplicationController
       support_unread: thread.support_unread == true,
       text_mom_unread_count: support_unread_count(thread)
     }
+  end
+
+  def debug_log(message, data = {})
+    return unless DEBUG_LOGGING
+
+    if data.present?
+      Rails.logger.info(
+        "[TextMomAdminBadge] #{message} #{data.inspect}"
+      )
+    else
+      Rails.logger.info(
+        "[TextMomAdminBadge] #{message}"
+      )
+    end
   end
 end

@@ -4,6 +4,8 @@ require "ringcentral"
 
 module Ringcentral
   class BlockPhoneNumber
+    DEBUG_LOGGING = false
+
     DEFAULT_LABEL = "Mom's Computer app monthly call limit".freeze
 
     def self.call(phone, label: DEFAULT_LABEL)
@@ -20,17 +22,17 @@ module Ringcentral
 
       return failure!("missing_phone") if normalized_phone.blank?
 
-      Rails.logger.info(
-        "[RingCentral Block Number] Starting phone=#{normalized_phone} " \
-        "extension_id=#{blocking_extension_id} path=#{caller_blocking_phone_numbers_path}"
+      debug_log(
+        "starting",
+        extension_configured: blocking_extension_id.present?
       )
 
       existing_record = existing_blocked_record(normalized_phone)
 
       if existing_record.present?
-        Rails.logger.info(
-          "[RingCentral Block Number] Already blocked " \
-          "phone=#{normalized_phone} record=#{existing_record.inspect}"
+        debug_log(
+          "already blocked",
+          record_id: existing_record["id"]
         )
 
         return {
@@ -46,11 +48,15 @@ module Ringcentral
         label: label
       }
 
-      response = rc_client.post(caller_blocking_phone_numbers_path, payload: payload)
+      response =
+        rc_client.post(
+          caller_blocking_phone_numbers_path,
+          payload: payload
+        )
 
-      Rails.logger.info(
-        "[RingCentral Block Number] Success phone=#{normalized_phone} " \
-        "response=#{response.body.inspect}"
+      debug_log(
+        "success",
+        response_present: response.body.present?
       )
 
       {
@@ -61,10 +67,13 @@ module Ringcentral
       }
     rescue StandardError => e
       Rails.logger.error(
-        "[RingCentral Block Number] FAILED phone=#{phone.inspect} " \
-        "extension_id=#{blocking_extension_id} #{e.class}: #{e.message}"
+        "[RingCentral Block Number] FAILED " \
+        "#{e.class}: #{e.message}"
       )
-      Rails.logger.error(e.backtrace.first(10).join("\n"))
+
+      Rails.logger.error(
+        e.backtrace.first(10).join("\n")
+      ) if e.backtrace.present?
 
       {
         success: false,
@@ -96,7 +105,8 @@ module Ringcentral
     end
 
     def caller_blocking_phone_numbers_path
-      "/restapi/v1.0/account/~/extension/#{blocking_extension_id}/caller-blocking/phone-numbers"
+      "/restapi/v1.0/account/~/extension/" \
+        "#{blocking_extension_id}/caller-blocking/phone-numbers"
     end
 
     def existing_blocked_record(normalized_phone)
@@ -123,7 +133,7 @@ module Ringcentral
 
     def failure!(reason)
       Rails.logger.error(
-        "[RingCentral Block Number] Cannot block phone=#{phone.inspect} reason=#{reason}"
+        "[RingCentral Block Number] Cannot block reason=#{reason}"
       )
 
       {
@@ -132,6 +142,14 @@ module Ringcentral
         error_class: "ValidationError",
         error_message: reason
       }
+    end
+
+    def debug_log(message, data = {})
+      return unless DEBUG_LOGGING
+
+      Rails.logger.info(
+        "[RingCentral Block Number] #{message} #{data.inspect}"
+      )
     end
   end
 end
