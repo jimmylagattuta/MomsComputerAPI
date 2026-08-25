@@ -18,9 +18,10 @@ module V1
       uploaded_images = uploaded_images.compact
 
       text = extract_text_param(params)
+      stream_id = normalized_stream_id(params[:stream_id])
 
       Rails.logger.info(
-        "[AskMomController] create: user_id=#{current_user.id} text_len=#{text.to_s.length} images=#{uploaded_images.length} content_type_hint=#{request.content_type}"
+        "[AskMomController] create: user_id=#{current_user.id} text_len=#{text.to_s.length} images=#{uploaded_images.length} content_type_hint=#{request.content_type} stream_id=#{stream_id.presence || "none"}"
       )
 
       if text.blank? && uploaded_images.empty?
@@ -233,6 +234,12 @@ module V1
 
         perf_log("TOTAL", perf_started_at)
 
+        broadcast_stream_complete(
+          stream_id,
+          conversation: conversation,
+          ai_message: ai_message
+        )
+
         render json: {
           conversation_id: conversation.id,
           message_id: ai_message.id,
@@ -316,6 +323,12 @@ module V1
 
         perf_log("TOTAL", perf_started_at)
 
+        broadcast_stream_complete(
+          stream_id,
+          conversation: conversation,
+          ai_message: ai_message
+        )
+
         render json: {
           conversation_id: conversation.id,
           message_id: ai_message.id,
@@ -390,6 +403,12 @@ module V1
         perf_log("usage_increment", stage_started_at)
         perf_log("TOTAL", perf_started_at)
 
+        broadcast_stream_complete(
+          stream_id,
+          conversation: conversation,
+          ai_message: ai_message
+        )
+
         render json: {
           conversation_id: conversation.id,
           message_id: ai_message.id,
@@ -420,7 +439,8 @@ module V1
         user_text: user_message.content,
         user: current_user,
         conversation: conversation,
-        user_message: user_message
+        user_message: user_message,
+        stream_id: stream_id
       )
       perf_log("llm_total", stage_started_at)
 
@@ -441,6 +461,13 @@ module V1
       title = sanitize_title(ai[:title].to_s.strip)
 
       if summary.empty?
+        broadcast_stream_event(
+          stream_id,
+          type: "error",
+          error: "llm_invalid_response",
+          message: "Assistant response unavailable. Please try again."
+        )
+
         render json: {
           error: "llm_invalid_response",
           message: "Assistant response unavailable. Please try again.",
@@ -495,6 +522,12 @@ module V1
       )
       perf_log("usage_increment", stage_started_at)
       perf_log("TOTAL", perf_started_at)
+
+      broadcast_stream_complete(
+        stream_id,
+        conversation: conversation,
+        ai_message: ai_message
+      )
 
       render json: {
         conversation_id: conversation.id,
@@ -811,7 +844,7 @@ module V1
     # ----------------------------
     # LLM (WITH IMAGES via image_url)
     # ----------------------------
-    def ask_mom_llm(user_text:, user:, conversation:, user_message:)
+    def ask_mom_llm(user_text:, user:, conversation:, user_message:, stream_id: nil)
       api_key = ENV["OPENAI_API_KEY"].to_s
       raise "Missing OPENAI_API_KEY" if api_key.empty?
 
@@ -887,13 +920,18 @@ module V1
         - Use the supplied conversation context when it helps answer the current message.
 
         OUTPUT
-        Return VALID JSON ONLY with exactly these keys:
-        risk_level: "low" | "medium" | "high"
-        title: short title
+        Return VALID JSON ONLY with exactly these keys, IN THIS ORDER:
         summary: string
         steps: array
+        risk_level: "low" | "medium" | "high"
+        title: short title
         escalate_suggested: boolean
         confidence: number from 0 to 1
+
+        IMPORTANT FOR STREAMING
+        - The summary key MUST be first in the JSON object.
+        - Put the complete user-facing answer in summary.
+        - Do not put JSON, markdown fences, labels, or commentary before the opening { character.
       TXT
       ctx = conversation_context_text(conversation, turns: 10, max_chars: 4500)
 
@@ -936,16 +974,51 @@ module V1
       perf_log("llm_prepare", llm_prepare_started_at)
 
       openai_started_at = perf_now
-      raw = openai_post_json!(
-        api_key: api_key,
-        url: "https://api.openai.com/v1/responses",
-        payload: payload,
-        timeout: timeout
-      )
+
+      output_text =
+        if stream_id.present?
+          summary_stream_state = {
+            buffer: +"",
+            emitted_length: 0,
+            finished: false
+          }
+
+          openai_stream_output_text!(
+            api_key: api_key,
+            url: "https://api.openai.com/v1/responses",
+            payload: payload,
+            timeout: timeout
+          ) do |delta|
+            next if delta.blank?
+
+            visible_delta = extract_streamed_json_string_delta!(
+              summary_stream_state,
+              delta,
+              field_name: "summary"
+            )
+
+            if visible_delta.present?
+              broadcast_stream_event(
+                stream_id,
+                type: "delta",
+                delta: visible_delta
+              )
+            end
+          end.to_s.strip
+        else
+          raw = openai_post_json!(
+            api_key: api_key,
+            url: "https://api.openai.com/v1/responses",
+            payload: payload,
+            timeout: timeout
+          )
+
+          extract_responses_output_text(raw).to_s.strip
+        end
+
       perf_log("openai_http", openai_started_at)
 
       parse_started_at = perf_now
-      output_text = extract_responses_output_text(raw).to_s.strip
 
       parsed =
         begin
@@ -968,8 +1041,190 @@ module V1
     end
 
     # ----------------------------
+    # Ask Mom streaming
+    # ----------------------------
+    def normalized_stream_id(value)
+      candidate = value.to_s.strip
+      return nil if candidate.empty?
+      return nil if candidate.length > 128
+      return nil unless candidate.match?(/\A[a-zA-Z0-9_-]+\z/)
+
+      candidate
+    end
+
+    def ask_mom_stream_name(stream_id)
+      "ask_mom_stream:#{current_user.id}:#{stream_id}"
+    end
+
+    def broadcast_stream_event(stream_id, payload)
+      return if stream_id.blank?
+
+      ActionCable.server.broadcast(
+        ask_mom_stream_name(stream_id),
+        payload.merge(stream_id: stream_id)
+      )
+    rescue => e
+      # Streaming is a perceived-speed enhancement. A cable hiccup must never
+      # fail the normal Ask Mom HTTP response.
+      Rails.logger.warn(
+        "[AskMomController] stream broadcast failed stream_id=#{stream_id} #{e.class}: #{e.message}"
+      )
+    end
+
+    def broadcast_stream_complete(stream_id, conversation:, ai_message:)
+      return if stream_id.blank?
+
+      broadcast_stream_event(
+        stream_id,
+        type: "complete",
+        conversation_id: conversation.id,
+        message_id: ai_message.id,
+        risk_level: ai_message.risk_level,
+        summary: ai_message.metadata["summary"],
+        steps: ai_message.metadata["steps"],
+        escalate_suggested: ai_message.metadata["escalate_suggested"],
+        confidence: ai_message.metadata["confidence"],
+        conversation_title: conversation.summary
+      )
+    end
+
+    # OpenAI is still required to return structured JSON because the app needs
+    # risk_level, steps, confidence, etc. This helper watches the partial JSON
+    # and emits ONLY newly-decoded characters from one string field (summary),
+    # so the user never sees raw JSON in the chat bubble.
+    def extract_streamed_json_string_delta!(state, incoming_delta, field_name:)
+      return "" if state[:finished]
+
+      state[:buffer] << incoming_delta.to_s
+      buffer = state[:buffer]
+
+      key_match = /"#{Regexp.escape(field_name)}"\s*:\s*"/.match(buffer)
+      return "" unless key_match
+
+      value_start = key_match.end(0)
+      raw_value = +""
+      escaped = false
+      closed = false
+      i = value_start
+
+      while i < buffer.length
+        ch = buffer[i]
+
+        if escaped
+          raw_value << ch
+          escaped = false
+        elsif ch == "\\"
+          raw_value << ch
+          escaped = true
+        elsif ch == '"'
+          closed = true
+          break
+        else
+          raw_value << ch
+        end
+
+        i += 1
+      end
+
+      decoded = decode_partial_json_string(raw_value)
+      emitted_length = state[:emitted_length].to_i
+      new_delta = decoded[emitted_length..].to_s
+
+      state[:emitted_length] = decoded.length
+      state[:finished] = true if closed
+
+      new_delta
+    rescue => e
+      Rails.logger.warn(
+        "[AskMomController] stream summary parse failed #{e.class}: #{e.message}"
+      )
+      ""
+    end
+
+    def decode_partial_json_string(raw_value)
+      candidate = raw_value.to_s
+
+      # A stream chunk may end halfway through an escape sequence (for example
+      # "\\u201" before the final digit arrives). Try the full value first,
+      # then trim only the tiny incomplete tail until it becomes valid JSON.
+      0.upto([candidate.length, 8].min) do |trim_count|
+        usable = trim_count.zero? ? candidate : candidate[0...-trim_count]
+
+        begin
+          return JSON.parse(%("#{usable}"))
+        rescue JSON::ParserError
+          next
+        end
+      end
+
+      ""
+    end
+
+    # ----------------------------
     # OpenAI HTTP helpers
     # ----------------------------
+    def openai_stream_output_text!(api_key:, url:, payload:, timeout:)
+      uri = URI(url)
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = true
+      http.open_timeout = timeout
+      http.read_timeout = timeout
+
+      req = Net::HTTP::Post.new(uri)
+      req["Authorization"] = "Bearer #{api_key}"
+      req["Content-Type"] = "application/json"
+      req["Accept"] = "text/event-stream"
+      req.body = payload.merge(stream: true).to_json
+
+      output_text = +""
+      sse_buffer = +""
+
+      http.request(req) do |res|
+        unless res.is_a?(Net::HTTPSuccess)
+          body = +""
+          res.read_body { |chunk| body << chunk }
+          raise "OpenAI error #{res.code}: #{body}"
+        end
+
+        res.read_body do |chunk|
+          sse_buffer << chunk.to_s
+          sse_buffer.gsub!("\r\n", "\n")
+
+          while (separator_index = sse_buffer.index("\n\n"))
+            raw_event = sse_buffer.slice!(0, separator_index + 2)
+            data_lines = raw_event.lines.filter_map do |line|
+              stripped = line.strip
+              next unless stripped.start_with?("data:")
+
+              stripped.delete_prefix("data:").strip
+            end
+
+            next if data_lines.empty?
+
+            data = data_lines.join("\n")
+            next if data == "[DONE]"
+
+            begin
+              event = JSON.parse(data)
+              next unless event["type"] == "response.output_text.delta"
+
+              delta = event["delta"].to_s
+              next if delta.empty?
+
+              output_text << delta
+              yield delta if block_given?
+            rescue JSON::ParserError => e
+              Rails.logger.warn(
+                "[AskMomController] ignoring malformed OpenAI SSE event: #{e.message}"
+              )
+            end
+          end
+        end
+      end
+
+      output_text
+    end
+
     def openai_post_json!(api_key:, url:, payload:, timeout:)
       uri = URI(url)
       http = Net::HTTP.new(uri.host, uri.port)

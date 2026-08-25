@@ -6,16 +6,25 @@ module ApplicationCable
     JWT_ALG = "HS256".freeze
 
     def connect
-      self.current_user, self.current_jwt_payload = find_verified_user
+      token = request.params[:token].presence || bearer_token_from_headers
+
+      if token.present?
+        self.current_user, self.current_jwt_payload = find_verified_user(token)
+      else
+        # Public Ask Mom is available before account creation, so its stream
+        # needs a guest WebSocket. An absent token is allowed to connect as a
+        # guest, but an invalid token is NEVER downgraded to guest access.
+        self.current_user = nil
+        self.current_jwt_payload = nil
+
+        Rails.logger.info("[ActionCable] Registered guest connection")
+      end
     end
 
     private
 
-    def find_verified_user
+    def find_verified_user(token)
       RevokedTokenCleanup.call
-
-      token = request.params[:token].presence || bearer_token_from_headers
-      raise "Unauthorized: Missing token" if token.blank?
 
       payload = decode_jwt(token)
       raise "Unauthorized: Invalid token" unless payload&.dig("user_id")

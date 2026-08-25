@@ -1,4 +1,8 @@
 # app/controllers/v1/public_ask_mom_controller.rb
+# frozen_string_literal: true
+
+require "digest"
+
 module V1
   class PublicAskMomController < ApplicationController
     skip_before_action :authenticate_user!, raise: false
@@ -12,6 +16,7 @@ module V1
 
       guest_id = params[:guest_id].to_s.strip
       text = params[:text].to_s.strip
+      stream_id = normalized_stream_id(params[:stream_id])
 
       # ============================================================
       # Request guard
@@ -35,6 +40,16 @@ module V1
         }, status: request_guard.status
       end
 
+      guest_key = Digest::SHA256.hexdigest(guest_id)
+
+      Rails.logger.info(
+        "[PUBLIC_ASK_MOM] create " \
+        "guest_id_digest=#{guest_key} " \
+        "text_len=#{text.length} " \
+        "images=#{uploaded_images.length} " \
+        "stream_id=#{stream_id.presence || "none"}"
+      )
+
       # ============================================================
       # Guest subscription / tier
       # ============================================================
@@ -49,8 +64,6 @@ module V1
       limits = AskMom::Limits.for_tier(tier)
 
       perf_log("tier_limits", stage_started_at)
-
-      guest_key = Digest::SHA256.hexdigest(guest_id)
 
       Rails.logger.info(
         "[PUBLIC_ASK_MOM] guest_subscription_check " \
@@ -114,15 +127,25 @@ module V1
 
       # ============================================================
       # Ask Mom responder
-      #
-      # This is likely where most of the request time will live,
-      # especially if PublicResponder makes an OpenAI/network call.
       # ============================================================
       stage_started_at = perf_now
 
+      on_summary_delta =
+        if stream_id.present?
+          lambda do |delta|
+            broadcast_public_stream_event(
+              guest_key,
+              stream_id,
+              type: "delta",
+              delta: delta
+            )
+          end
+        end
+
       ai = AskMom::PublicResponder.new(
         text: text,
-        image_urls: image_urls
+        image_urls: image_urls,
+        on_summary_delta: on_summary_delta
       ).call
 
       perf_log("public_responder", stage_started_at)
@@ -148,6 +171,14 @@ module V1
         usage_payload = limiter.usage_payload
         perf_log("usage_payload_on_error", stage_started_at)
 
+        broadcast_public_stream_event(
+          guest_key,
+          stream_id,
+          type: "error",
+          error: "assistant_unavailable",
+          message: "Ask Mom could not answer right now. Please try again."
+        )
+
         perf_log("TOTAL", request_started_at)
 
         return render json: {
@@ -169,6 +200,22 @@ module V1
 
       perf_log("usage_increment", stage_started_at)
 
+      # Complete event is useful even for local fast-path answers because it
+      # replaces any partial summary with the final structured answer.
+      broadcast_public_stream_event(
+        guest_key,
+        stream_id,
+        type: "complete",
+        risk_level: ai[:risk_level],
+        summary: summary,
+        steps: steps,
+        escalate_suggested: !!ai[:escalate_suggested],
+        confidence: ai[:confidence].to_f,
+        show_contact_panel: false,
+        escalation_reason: nil,
+        limits: updated_limits
+      )
+
       # ============================================================
       # Total request time
       # ============================================================
@@ -188,7 +235,18 @@ module V1
     rescue => e
       perf_log("TOTAL_ERROR", request_started_at) if defined?(request_started_at) && request_started_at
 
-      Rails.logger.error("❌ [PUBLIC_ASK_MOM] #{e.class}: #{e.message}")
+      if defined?(guest_key) && guest_key.present? &&
+         defined?(stream_id) && stream_id.present?
+        broadcast_public_stream_event(
+          guest_key,
+          stream_id,
+          type: "error",
+          error: "public_ask_mom_failed",
+          message: "Ask Mom could not answer right now. Please try again."
+        )
+      end
+
+      Rails.logger.error("[PUBLIC_ASK_MOM] #{e.class}: #{e.message}")
       Rails.logger.error(e.backtrace.first(12).join("\n")) if e.backtrace
 
       render json: {
@@ -200,8 +258,42 @@ module V1
     private
 
     # ============================================================
+    # Public Ask Mom streaming
+    # ============================================================
+
+    def normalized_stream_id(value)
+      candidate = value.to_s.strip
+      return nil if candidate.empty?
+      return nil if candidate.length > 128
+      return nil unless candidate.match?(/\A[a-zA-Z0-9_-]+\z/)
+
+      candidate
+    end
+
+    def public_stream_name(guest_key, stream_id)
+      "public_ask_mom_stream:#{guest_key}:#{stream_id}"
+    end
+
+    def broadcast_public_stream_event(guest_key, stream_id, payload)
+      return if guest_key.blank? || stream_id.blank?
+
+      ActionCable.server.broadcast(
+        public_stream_name(guest_key, stream_id),
+        payload.merge(stream_id: stream_id)
+      )
+    rescue => e
+      # Streaming must never make the normal HTTP request fail.
+      Rails.logger.warn(
+        "[PUBLIC_ASK_MOM] stream broadcast failed " \
+        "guest_digest=#{guest_key.to_s.first(12)} " \
+        "stream_id=#{stream_id} #{e.class}: #{e.message}"
+      )
+    end
+
+    # ============================================================
     # Performance instrumentation
     # ============================================================
+
     def perf_now
       Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end

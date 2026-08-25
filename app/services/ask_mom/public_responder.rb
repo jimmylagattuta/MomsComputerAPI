@@ -7,9 +7,10 @@ require "uri"
 
 module AskMom
   class PublicResponder
-    def initialize(text:, image_urls: [])
+    def initialize(text:, image_urls: [], on_summary_delta: nil)
       @text = text.to_s
       @image_urls = Array(image_urls).compact
+      @on_summary_delta = on_summary_delta
     end
 
     def call
@@ -23,12 +24,14 @@ module AskMom
       # Fast path: obvious high-risk scam language
       # ============================================================
       if pre_risk_level == "high"
+        summary = "Stop here. This has scam warning signs, especially if money, codes, gift cards, crypto, or remote access are involved."
+        emit_summary_delta(summary)
         perf_log("TOTAL", total_started_at)
 
         return {
           risk_level: "high",
           title: "Possible scam",
-          summary: "Stop here. This has scam warning signs, especially if money, codes, gift cards, crypto, or remote access are involved.",
+          summary: summary,
           steps: [
             "Do not send money, gift cards, crypto, passwords, or verification codes.",
             "Do not install remote-access apps like AnyDesk or TeamViewer.",
@@ -50,13 +53,15 @@ module AskMom
       # "Hi", "Hello", "Hey", etc.
       # ============================================================
       if simple_greeting?
+        summary = "Hi! I'm Ask Mom. Tell me what's going on, or send me a screenshot and I'll help you figure it out safely."
+        emit_summary_delta(summary)
         perf_log("greeting_fast_path", total_started_at)
         perf_log("TOTAL", total_started_at)
 
         return {
           risk_level: "low",
           title: "Hello",
-          summary: "Hi! I'm Ask Mom. Tell me what's going on, or send me a screenshot and I'll help you figure it out safely.",
+          summary: summary,
           steps: [],
           escalate_suggested: false,
           confidence: 0.99,
@@ -241,13 +246,18 @@ module AskMom
         - Vary wording naturally instead of repeating canned reassurance.
 
         OUTPUT
-        Return VALID JSON ONLY with exactly these keys:
-        risk_level: "low" | "medium" | "high"
-        title: short title
+        Return VALID JSON ONLY with exactly these keys, IN THIS ORDER:
         summary: string
         steps: array
+        risk_level: "low" | "medium" | "high"
+        title: short title
         escalate_suggested: boolean
         confidence: number from 0 to 1
+
+        IMPORTANT FOR STREAMING
+        - The summary key MUST be first in the JSON object.
+        - Put the complete user-facing opening answer in summary.
+        - Do not put JSON, markdown fences, labels, or commentary before the opening { character.
       TXT
 
       prepare_started_at = perf_now
@@ -297,18 +307,44 @@ module AskMom
 
       http_started_at = perf_now
 
-      raw = openai_post_json!(
-        api_key: api_key,
-        url: "https://api.openai.com/v1/responses",
-        payload: payload,
-        timeout: timeout
-      )
+      output_text =
+        if @on_summary_delta.respond_to?(:call)
+          summary_stream_state = {
+            buffer: +"",
+            emitted_length: 0,
+            finished: false
+          }
+
+          openai_stream_output_text!(
+            api_key: api_key,
+            url: "https://api.openai.com/v1/responses",
+            payload: payload,
+            timeout: timeout
+          ) do |delta|
+            next if delta.blank?
+
+            visible_delta = extract_streamed_json_string_delta!(
+              summary_stream_state,
+              delta,
+              field_name: "summary"
+            )
+
+            emit_summary_delta(visible_delta) if visible_delta.present?
+          end.to_s.strip
+        else
+          raw = openai_post_json!(
+            api_key: api_key,
+            url: "https://api.openai.com/v1/responses",
+            payload: payload,
+            timeout: timeout
+          )
+
+          extract_responses_output_text(raw).to_s.strip
+        end
 
       perf_log("openai_http", http_started_at)
 
       parse_started_at = perf_now
-
-      output_text = extract_responses_output_text(raw).to_s.strip
 
       parsed =
         begin
@@ -347,6 +383,151 @@ module AskMom
       perf_log("llm_total", llm_total_started_at)
 
       result
+    end
+
+    # ============================================================
+    # Streaming helpers
+    # ============================================================
+
+    def emit_summary_delta(delta)
+      return unless @on_summary_delta.respond_to?(:call)
+      return if delta.to_s.empty?
+
+      @on_summary_delta.call(delta.to_s)
+    rescue => e
+      # Streaming is only a perceived-speed enhancement. Never let a socket
+      # problem fail the normal Public Ask Mom HTTP response.
+      Rails.logger.warn(
+        "[PUBLIC_RESPONDER] summary stream callback failed #{e.class}: #{e.message}"
+      )
+    end
+
+    def extract_streamed_json_string_delta!(state, incoming_delta, field_name:)
+      return "" if state[:finished]
+
+      state[:buffer] << incoming_delta.to_s
+      buffer = state[:buffer]
+
+      key_match = /"#{Regexp.escape(field_name)}"\s*:\s*"/.match(buffer)
+      return "" unless key_match
+
+      value_start = key_match.end(0)
+      raw_value = +""
+      escaped = false
+      closed = false
+      i = value_start
+
+      while i < buffer.length
+        ch = buffer[i]
+
+        if escaped
+          raw_value << ch
+          escaped = false
+        elsif ch == "\\"
+          raw_value << ch
+          escaped = true
+        elsif ch == '"'
+          closed = true
+          break
+        else
+          raw_value << ch
+        end
+
+        i += 1
+      end
+
+      decoded = decode_partial_json_string(raw_value)
+      emitted_length = state[:emitted_length].to_i
+      new_delta = decoded[emitted_length..].to_s
+
+      state[:emitted_length] = decoded.length
+      state[:finished] = true if closed
+
+      new_delta
+    rescue => e
+      Rails.logger.warn(
+        "[PUBLIC_RESPONDER] stream summary parse failed #{e.class}: #{e.message}"
+      )
+      ""
+    end
+
+    def decode_partial_json_string(raw_value)
+      candidate = raw_value.to_s
+
+      0.upto([candidate.length, 8].min) do |trim_count|
+        usable = trim_count.zero? ? candidate : candidate[0...-trim_count]
+
+        begin
+          return JSON.parse(%("#{usable}"))
+        rescue JSON::ParserError
+          next
+        end
+      end
+
+      ""
+    end
+
+    def openai_stream_output_text!(api_key:, url:, payload:, timeout:)
+      uri = URI(url)
+
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = true
+      http.open_timeout = timeout
+      http.read_timeout = timeout
+
+      req = Net::HTTP::Post.new(uri)
+      req["Authorization"] = "Bearer #{api_key}"
+      req["Content-Type"] = "application/json"
+      req["Accept"] = "text/event-stream"
+      req.body = payload.merge(stream: true).to_json
+
+      output_text = +""
+      sse_buffer = +""
+
+      http.request(req) do |res|
+        unless res.is_a?(Net::HTTPSuccess)
+          body = +""
+          res.read_body { |chunk| body << chunk }
+          raise "OpenAI error #{res.code}: #{body}"
+        end
+
+        res.read_body do |chunk|
+          sse_buffer << chunk.to_s
+          sse_buffer.gsub!("\r\n", "\n")
+
+          while (separator_index = sse_buffer.index("\n\n"))
+            raw_event = sse_buffer.slice!(0, separator_index + 2)
+            data_lines = raw_event.lines.filter_map do |line|
+              stripped = line.strip
+              next unless stripped.start_with?("data:")
+
+              stripped.delete_prefix("data:").strip
+            end
+
+            next if data_lines.empty?
+
+            data = data_lines.join("\n")
+            next if data == "[DONE]"
+
+            begin
+              event = JSON.parse(data)
+              next unless event["type"] == "response.output_text.delta"
+
+              delta = event["delta"].to_s
+              next if delta.empty?
+
+              output_text << delta
+              yield delta if block_given?
+            rescue JSON::ParserError => e
+              Rails.logger.warn(
+                "[PUBLIC_RESPONDER] ignoring malformed OpenAI SSE event: #{e.message}"
+              )
+            end
+          end
+        end
+      end
+
+      output_text
     end
 
     def openai_post_json!(api_key:, url:, payload:, timeout:)
