@@ -4,6 +4,8 @@ module V1
     skip_before_action :authenticate_user!, raise: false
 
     def create
+      request_started_at = perf_now
+
       uploaded_images = params[:images]
       uploaded_images = [uploaded_images].compact unless uploaded_images.is_a?(Array)
       uploaded_images = uploaded_images.compact
@@ -11,36 +13,56 @@ module V1
       guest_id = params[:guest_id].to_s.strip
       text = params[:text].to_s.strip
 
+      # ============================================================
+      # Request guard
+      # ============================================================
+      stage_started_at = perf_now
+
       request_guard = AskMom::PublicRequestGuard.call(
         guest_id: guest_id,
         text: text,
         images: uploaded_images
       )
 
+      perf_log("request_guard", stage_started_at)
+
       unless request_guard.allowed
+        perf_log("TOTAL", request_started_at)
+
         return render json: {
           error: request_guard.error,
           message: request_guard.message
         }, status: request_guard.status
       end
 
+      # ============================================================
+      # Guest subscription / tier
+      # ============================================================
+      stage_started_at = perf_now
+
       anonymous_subscriber =
         ::Revenuecat::AnonymousSubscriptionActive.call(guest_id: guest_id)
 
       tier = anonymous_subscriber ? :subscriber : :guest
-      limits = AskMom::Limits::CONFIG.fetch(tier)
+
+      # We already know the tier here, so don't resolve it again.
+      limits = AskMom::Limits.for_tier(tier)
+
+      perf_log("tier_limits", stage_started_at)
+
+      guest_key = Digest::SHA256.hexdigest(guest_id)
 
       Rails.logger.info(
         "[PUBLIC_ASK_MOM] guest_subscription_check " \
-        "guest_id_digest=#{Digest::SHA256.hexdigest(guest_id)} " \
+        "guest_id_digest=#{guest_key} " \
         "tier=#{tier} " \
         "anonymous_subscriber=#{anonymous_subscriber}"
       )
 
-      # Use a stable server-side digest for cache keys instead of the raw guest_id.
-      # This keeps guest IDs out of cache keys/log-ish places while preserving
-      # the same limit identity for the same device guest ID.
-      guest_key = Digest::SHA256.hexdigest(guest_id)
+      # ============================================================
+      # Limiter setup / first-message check
+      # ============================================================
+      stage_started_at = perf_now
 
       limiter = AskMom::UsageLimiter.new(
         actor_key: "guest:#{guest_key}",
@@ -51,19 +73,35 @@ module V1
 
       new_conversation = first_guest_message_today?(guest_key)
 
+      perf_log("limiter_setup", stage_started_at)
+
+      # ============================================================
+      # Usage limit check
+      # ============================================================
+      stage_started_at = perf_now
+
       check = limiter.check!(
         text: text,
         image_count: uploaded_images.length,
         new_conversation: new_conversation
       )
 
+      perf_log("usage_check", stage_started_at)
+
       unless check.allowed
+        perf_log("TOTAL", request_started_at)
+
         return render json: {
           error: check.error,
           message: check.message,
           limits: check.limits
         }, status: check.status
       end
+
+      # ============================================================
+      # Public image upload
+      # ============================================================
+      stage_started_at = perf_now
 
       image_urls =
         if uploaded_images.any?
@@ -72,26 +110,69 @@ module V1
           []
         end
 
+      perf_log("image_upload", stage_started_at)
+
+      # ============================================================
+      # Ask Mom responder
+      #
+      # This is likely where most of the request time will live,
+      # especially if PublicResponder makes an OpenAI/network call.
+      # ============================================================
+      stage_started_at = perf_now
+
       ai = AskMom::PublicResponder.new(
         text: text,
         image_urls: image_urls
       ).call
 
+      perf_log("public_responder", stage_started_at)
+
+      # ============================================================
+      # Response normalization
+      # ============================================================
+      stage_started_at = perf_now
+
       summary = ai[:summary].to_s.strip
-      steps = ai[:steps].is_a?(Array) ? ai[:steps].map(&:to_s).reject(&:blank?) : []
+
+      steps =
+        if ai[:steps].is_a?(Array)
+          ai[:steps].map(&:to_s).reject(&:blank?)
+        else
+          []
+        end
+
+      perf_log("response_normalization", stage_started_at)
 
       if summary.blank?
+        stage_started_at = perf_now
+        usage_payload = limiter.usage_payload
+        perf_log("usage_payload_on_error", stage_started_at)
+
+        perf_log("TOTAL", request_started_at)
+
         return render json: {
           error: "assistant_unavailable",
           message: "Ask Mom could not answer right now. Please try again.",
-          limits: limiter.usage_payload
+          limits: usage_payload
         }, status: :bad_gateway
       end
+
+      # ============================================================
+      # Usage increment
+      # ============================================================
+      stage_started_at = perf_now
 
       updated_limits = limiter.increment!(
         image_count: uploaded_images.length,
         new_conversation: new_conversation
       )
+
+      perf_log("usage_increment", stage_started_at)
+
+      # ============================================================
+      # Total request time
+      # ============================================================
+      perf_log("TOTAL", request_started_at)
 
       render json: {
         guest_id: guest_id,
@@ -105,6 +186,8 @@ module V1
         limits: updated_limits
       }, status: :ok
     rescue => e
+      perf_log("TOTAL_ERROR", request_started_at) if defined?(request_started_at) && request_started_at
+
       Rails.logger.error("❌ [PUBLIC_ASK_MOM] #{e.class}: #{e.message}")
       Rails.logger.error(e.backtrace.first(12).join("\n")) if e.backtrace
 
@@ -116,13 +199,32 @@ module V1
 
     private
 
+    # ============================================================
+    # Performance instrumentation
+    # ============================================================
+    def perf_now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+
+    def perf_log(stage, started_at)
+      elapsed_ms = (perf_now - started_at) * 1000.0
+
+      Rails.logger.info(
+        "[PUBLIC_ASK_MOM_PERF] #{stage}=#{format('%.1f', elapsed_ms)}ms"
+      )
+    end
+
     def first_guest_message_today?(guest_key)
       key = "ask_mom:conversation:#{Date.current.iso8601}:guest:#{guest_key}:public"
       raw = Rails.cache.read(key)
 
       raw.blank? || raw["messages_used_in_conversation"].to_i <= 0
     rescue => e
-      Rails.logger.warn("[PUBLIC_ASK_MOM] first_guest_message_today? failed: #{e.class} - #{e.message}")
+      Rails.logger.warn(
+        "[PUBLIC_ASK_MOM] first_guest_message_today? failed: " \
+        "#{e.class} - #{e.message}"
+      )
+
       true
     end
   end

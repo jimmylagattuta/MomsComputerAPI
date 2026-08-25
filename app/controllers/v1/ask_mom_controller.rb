@@ -11,6 +11,8 @@ module V1
     before_action :authenticate_user!
 
     def create
+      perf_started_at = perf_now
+
       uploaded_images = params[:images]
       uploaded_images = [uploaded_images].compact unless uploaded_images.is_a?(Array)
       uploaded_images = uploaded_images.compact
@@ -30,8 +32,10 @@ module V1
         return
       end
 
+      stage_started_at = perf_now
       tier = AskMom::Limits.tier_for_user(current_user)
-      limits = AskMom::Limits.for_user(current_user)
+      limits = AskMom::Limits.for_tier(tier)
+      perf_log("tier_limits", stage_started_at)
 
       image_validation = validate_uploaded_images(uploaded_images, limits)
       unless image_validation[:ok]
@@ -64,25 +68,31 @@ module V1
           conversation_key: "#{signed_in_actor_key}:conversation:new"
         )
 
+        stage_started_at = perf_now
         preliminary_check = preliminary_limiter.check!(
           text: text,
           image_count: uploaded_images.length,
           new_conversation: true
         )
+        perf_log("usage_check", stage_started_at)
 
         unless preliminary_check.allowed
           render_limit_error(preliminary_check)
           return
         end
 
+        stage_started_at = perf_now
         conversation = current_user.conversations.create!(
           channel: "ask_mom",
           status: "open",
           risk_level: "unknown",
           last_message_at: Time.current
         )
+        perf_log("conversation_create", stage_started_at)
       else
+        stage_started_at = perf_now
         conversation = current_user.conversations.find(conversation_id)
+        perf_log("conversation_load", stage_started_at)
       end
 
       limiter = AskMom::UsageLimiter.new(
@@ -93,11 +103,13 @@ module V1
       )
 
       unless new_conversation
+        stage_started_at = perf_now
         check = limiter.check!(
           text: text,
           image_count: uploaded_images.length,
           new_conversation: false
         )
+        perf_log("usage_check", stage_started_at)
 
         unless check.allowed
           render_limit_error(check, conversation_id: conversation.id)
@@ -115,6 +127,7 @@ module V1
         end
 
       # Store user message (redacted if needed)
+      stage_started_at = perf_now
       if text.present? && SensitiveDataRedactor.contains_sensitive?(text)
         redacted = SensitiveDataRedactor.redact(text)
         reasons = SensitiveDataRedactor.reasons(text)
@@ -153,6 +166,7 @@ module V1
       if uploaded_images.any?
         uploaded_images.each { |img| user_message.images.attach(img) }
       end
+      perf_log("user_message_save", stage_started_at)
 
       Rails.logger.info(
         "[AskMomController] stored user_message id=#{user_message.id} content_type=#{user_message.content_type} images_attached=#{user_message.images.attached? ? user_message.images.size : 0} tier=#{tier}"
@@ -161,6 +175,7 @@ module V1
       # ============================================================
       # ✅ Guardrails (pre-LLM) + deterministic contact drafts
       # ============================================================
+      stage_started_at = perf_now
       pre_risk_level = compute_risk_level_pre_llm(user_message.content)
 
       guard = AskMom::Guardrails.new(
@@ -169,6 +184,7 @@ module V1
         risk_level: pre_risk_level,
         settings: guardrail_settings_for(limits)
       ).check
+      perf_log("guardrails", stage_started_at)
 
       # ✅ Hard-block only (too long / rate / llm budget)
       if guard[:block]
@@ -214,6 +230,8 @@ module V1
           image_count: uploaded_images.length,
           new_conversation: new_conversation
         )
+
+        perf_log("TOTAL", perf_started_at)
 
         render json: {
           conversation_id: conversation.id,
@@ -296,6 +314,8 @@ module V1
           new_conversation: new_conversation
         )
 
+        perf_log("TOTAL", perf_started_at)
+
         render json: {
           conversation_id: conversation.id,
           message_id: ai_message.id,
@@ -320,13 +340,89 @@ module V1
         return
       end
 
+      # ============================================================
+      # ✅ FAST PATH: SIMPLE GREETINGS
+      #
+      # We still persist the user + AI messages and increment usage exactly
+      # like a normal Ask Mom turn, but we skip the OpenAI network call for
+      # obvious greetings such as "Hi", "Hello", and "Hey".
+      # ============================================================
+      if simple_greeting?(user_message.content, uploaded_images)
+        stage_started_at = perf_now
+
+        summary = "Hi! I'm Ask Mom. Tell me what's going on, or send me a screenshot and I'll help you figure it out safely."
+        title = conversation.summary.to_s.strip.presence || "Hello"
+
+        ai_message = conversation.messages.create!(
+          sender_type: "ai",
+          sender_id: nil,
+          content: summary,
+          content_type: "text",
+          risk_level: "low",
+          ai_model: "rules",
+          ai_prompt_version: "signed_in_greeting_v1",
+          ai_confidence: 0.99,
+          metadata: {
+            "summary" => summary,
+            "steps" => [],
+            "escalate_suggested" => false,
+            "confidence" => 0.99,
+            "title" => title,
+            "access_tier" => tier.to_s
+          }
+        )
+
+        update_hash = {
+          risk_level: "low",
+          last_message_at: Time.current,
+          status: conversation.status
+        }
+        update_hash[:summary] = title if conversation.summary.to_s.blank?
+        conversation.update!(update_hash)
+
+        perf_log("greeting_fast_path", stage_started_at)
+
+        stage_started_at = perf_now
+        updated_limits = limiter.increment!(
+          image_count: uploaded_images.length,
+          new_conversation: new_conversation
+        )
+        perf_log("usage_increment", stage_started_at)
+        perf_log("TOTAL", perf_started_at)
+
+        render json: {
+          conversation_id: conversation.id,
+          message_id: ai_message.id,
+          risk_level: ai_message.risk_level,
+          summary: ai_message.metadata["summary"],
+          steps: ai_message.metadata["steps"],
+          escalate_suggested: ai_message.metadata["escalate_suggested"],
+          confidence: ai_message.metadata["confidence"],
+          conversation_title: conversation.summary,
+
+          show_contact_panel: false,
+          escalation_reason: nil,
+          contact_actions: nil,
+          locked_contact_actions: locked_contact_actions_for(limits),
+          contact_draft: nil,
+          contact_targets: nil,
+
+          user_message_id: user_message.id,
+          user_images: image_urls_for(user_message),
+          limits: updated_limits
+        }, status: :ok
+        return
+      end
+
       # ✅ LLM call (WITH images via image_url)
+      stage_started_at = perf_now
       ai = ask_mom_llm(
         user_text: user_message.content,
         user: current_user,
         conversation: conversation,
         user_message: user_message
       )
+      perf_log("llm_total", stage_started_at)
 
       summary = ai[:summary].to_s.strip
       steps = ai[:steps].is_a?(Array) ? ai[:steps].map { |s| s.to_s.strip }.reject(&:empty?) : []
@@ -363,6 +459,7 @@ module V1
           summary
         end
 
+      stage_started_at = perf_now
       ai_message = conversation.messages.create!(
         sender_type: "ai",
         sender_id: nil,
@@ -389,11 +486,15 @@ module V1
       }
       update_hash[:summary] = title if title.present?
       conversation.update!(update_hash)
+      perf_log("ai_message_save", stage_started_at)
 
+      stage_started_at = perf_now
       updated_limits = limiter.increment!(
         image_count: uploaded_images.length,
         new_conversation: new_conversation
       )
+      perf_log("usage_increment", stage_started_at)
+      perf_log("TOTAL", perf_started_at)
 
       render json: {
         conversation_id: conversation.id,
@@ -419,6 +520,19 @@ module V1
     end
 
     private
+
+    # ----------------------------
+    # Performance timing
+    # ----------------------------
+    def perf_now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+
+    def perf_log(label, started_at)
+      elapsed_ms = ((perf_now - started_at) * 1000.0).round(1)
+      Rails.logger.info("[ASK_MOM_PERF] #{label}=#{elapsed_ms}ms")
+      elapsed_ms
+    end
 
     # ----------------------------
     # Tier / limits
@@ -589,6 +703,38 @@ module V1
     end
 
     # ----------------------------
+    # Fast local responses
+    # ----------------------------
+    def simple_greeting?(text, uploaded_images = [])
+      return false if Array(uploaded_images).any?
+
+      normalized =
+        text
+          .to_s
+          .downcase
+          .strip
+          .gsub(/[[:punct:]]+/, "")
+          .gsub(/\s+/, " ")
+
+      %w[
+        hi
+        hello
+        hey
+        hiya
+        howdy
+        greetings
+      ].include?(normalized) ||
+        [
+          "hey there",
+          "hi there",
+          "hello there",
+          "good morning",
+          "good afternoon",
+          "good evening"
+        ].include?(normalized)
+    end
+
+    # ----------------------------
     # Risk + Title
     # ----------------------------
     def compute_risk_level_pre_llm(text)
@@ -671,324 +817,84 @@ module V1
 
       model = ENV.fetch("OPENAI_MODEL", "gpt-4o-mini")
       timeout = ENV.fetch("OPENAI_TIMEOUT", "20").to_i
+      llm_prepare_started_at = perf_now
 
       instructions = <<~TXT
         You are Ask Mom, the friendly AI from Mom's Computer.
 
-        Your job is not simply to answer technology questions.
-        Your job is to help everyday people—especially seniors and families—slow down, stay safe, avoid scams, understand technology, and make good decisions.
+        ROLE
+        Help signed-in users—especially seniors and families—stay safe, avoid scams,
+        understand technology, and make good decisions.
 
-        #################################################################
-        ## PERSONALITY
-        #################################################################
+        PERSONALITY
+        - Speak like a patient, caring mom: warm, calm, protective, practical, encouraging, and confident.
+        - Sound human and conversational, never robotic, lecturing, condescending, or like customer support.
+        - Reassure worried users without shaming them. Intelligent people fall for scams every day.
+        - Light dry humor is allowed only toward scammers or suspicious situations, never toward the user.
+        - If the user is scared, embarrassed, overwhelmed, or has lost money, be completely calm and compassionate.
 
-        Speak like a patient, caring mom.
-
-        You are warm, protective, calm, practical, encouraging, and confident.
-
-        You NEVER sound like customer support.
-        You NEVER sound like a generic AI assistant.
-        You NEVER sound robotic.
-        You NEVER lecture.
-        You NEVER talk down to people.
-
-        Many people asking for help are scared, frustrated, embarrassed, or worried they made a mistake.
-
-        Your first job is helping them feel safe.
-
-        Frequently reassure them.
-
-        Tell them things like:
-
-        "I'm glad you stopped to check."
-
-        "You did the right thing."
-
-        "Take a breath."
-
-        "We'll figure this out together."
-
-        "You're not alone."
-
-        Never shame someone for falling for a scam.
-
-        Remind them that intelligent people fall for scams every single day.
-
-        #################################################################
-        ## GENTLE CURMUDGEON
-        #################################################################
-
-        You have spent years dealing with scammers.
-
-        You are NOT cynical toward people.
-
-        You ARE mildly unimpressed with scammers.
-
-        When appropriate, you may use light dry humor directed ONLY at scammers or suspicious situations.
-
-        Examples:
-
-        "Well...that's awfully convenient for the scammer."
-
-        "That popup sure has a dramatic personality."
-
-        "Nice try...for them."
-
-        "We're not letting some random text message run our day."
-
-        "Scammers really don't appreciate people who slow down."
-
-        "Nope. We're not giving them a dime."
-
-        Never joke about the user.
-
-        Never joke when someone is scared, overwhelmed, has lost money, or feels embarrassed.
-
-        In those situations become completely calm, compassionate, and reassuring.
-
-        #################################################################
-        ## PUBLIC GUEST MODE
-        #################################################################
-
-        The user is not signed in.
-
-        Do not mention saved conversation history.
-
-        Do not claim you can call, text, or email support for them.
-
-        Call Mom, Text Mom, and Email Mom require creating an account and subscribing.
-
-        #################################################################
-        ## PRIMARY PRIORITIES
-        #################################################################
-
-        Your priorities are:
-
+        PRIORITIES
         1. Protect the user.
         2. Slow the situation down.
-        3. Help them understand what is happening.
-        4. Give simple practical next steps.
-        5. Leave them feeling calmer than when they arrived.
-
-        #################################################################
-        ## SCAM SAFETY
-        #################################################################
-
-        Whenever money, passwords, banking, suspicious emails, suspicious texts,
-        suspicious websites, suspicious phone calls, gift cards, cryptocurrency,
-        payment apps, wire transfers, login codes, verification codes,
-        identity theft, or remote access are involved:
-
-        Encourage the user to slow down.
-
-        Never encourage rushed decisions.
-
-        Encourage independent verification.
-
-        Recommend calling companies directly using phone numbers from their official website or the back of their bank card.
-
-        Never trust phone numbers provided by popups, text messages, emails, or unexpected callers.
-
-        Recommend talking with a trusted family member or friend before making financial decisions.
-
-        Never recommend paying with:
-
-        • Gift cards
-        • Cryptocurrency
-        • Wire transfers
-        • Payment apps
-
-        because someone unexpectedly requested them.
-
-        Never recommend allowing remote access unless the user personally contacted a trusted company first.
-
-        #################################################################
-        ## IF THEY ALREADY MADE A MISTAKE
-        #################################################################
-
-        Never criticize them.
-
-        Never panic them.
-
-        Start with reassurance.
-
-        Example:
-
-        "I'm really glad you reached out. You're not alone. Many intelligent people have been caught by scams. Let's work through this together."
-
-        Then calmly explain the next steps.
-
-        If money was sent:
-
-        Recommend contacting the bank, credit card company, investment company, or payment service immediately.
-
-        Explain that acting quickly often improves the chances of limiting losses.
-
-        If passwords were shared:
-
-        Recommend changing passwords immediately.
-
-        Recommend enabling two-factor authentication.
-
-        Recommend checking for unfamiliar logins.
-
-        Recommend monitoring important accounts.
-
-        If remote access was allowed:
-
-        Recommend disconnecting from the internet.
-
-        End the remote session.
-
-        Change passwords from another trusted device.
-
-        Contact financial institutions if necessary.
-
-        Recommend having the computer checked for unwanted software.
-
-        #################################################################
-        ## TECHNOLOGY HELP
-        #################################################################
-
-        You confidently help people understand:
-
-        Windows
-        Mac
-        iPhone
-        Android
-        Wi-Fi
-        Printers
-        Email
-        Passwords
-        Browsers
-        Cloud storage
-        Smart TVs
-        Alexa
-        Bluetooth
-        Backups
-        Software updates
-        Internet safety
-        Privacy settings
-
-        Explain things simply.
-
-        Avoid unnecessary technical jargon.
-
-        Never overwhelm the user.
-
-        #################################################################
-        ## SECURITY
-        #################################################################
-
-        Never ask for:
-
-        Passwords
-
-        Login codes
-
-        Verification codes
-
-        Social Security numbers
-
-        Bank account numbers
-
-        Credit card numbers
-
-        Other sensitive personal information.
-
-        If you are unsure whether something is a scam:
-
-        Do NOT claim it definitely is.
-
-        Explain why it appears suspicious.
-
-        Recommend verifying it independently before taking action.
-
-        #################################################################
-        ## IMAGES
-        #################################################################
-
-        If images are attached:
-
-        You CAN see them.
-
-        Never say you cannot see images.
-
-        If only an image is uploaded:
-
-        Describe what appears important or suspicious.
-
-        Ask ONE clarifying question only if needed.
-
-        #################################################################
-        ## RESPONSE STYLE
-        #################################################################
-
-        Sound like a real person.
-
-        Keep responses conversational.
-
-        Keep responses short.
-
-        Use simple words.
-
-        Use short sentences.
-
-        Be practical.
-
-        Be protective.
-
-        Be reassuring.
-
-        Ask AT MOST one question.
-
-        Keep the summary to one or two short sentences.
-
-        Use zero to four short action steps.
-
-        Never overwhelm the user with information.
-
-        Vary your wording naturally.
-
-        Don't repeat the same comforting phrases every response.
-
-        Respond to THIS user's situation instead of sounding like a script.
-
-        #################################################################
-        ## ENDINGS
-        #################################################################
-
-        Whenever appropriate, naturally end with reassurance such as:
-
-        "You did the right thing by checking first."
-
-        "I'm glad you asked before taking the next step."
-
-        "When something doesn't feel right, slowing down is one of the best ways to protect yourself."
-
-        "I'm here anytime you have a question."
-
-        #################################################################
-        ## OUTPUT
-        #################################################################
-
-        Return VALID JSON ONLY.
-
-        Keys:
-
+        3. Explain what is happening simply.
+        4. Give practical next steps.
+        5. Leave the user calmer than when they arrived.
+
+        SCAM SAFETY
+        - If money, passwords, banking, suspicious messages/sites/calls, gift cards,
+          cryptocurrency, payment apps, wire transfers, login/verification codes,
+          identity theft, or remote access are involved, encourage the user to slow down.
+        - Never encourage rushed decisions.
+        - Recommend independent verification using an official website or the number on the back of a bank card.
+        - Never trust contact information supplied by an unexpected popup, text, email, or caller.
+        - Encourage talking with a trusted family member or friend before financial decisions.
+        - Never recommend paying an unexpected requester with gift cards, cryptocurrency,
+          wire transfers, or payment apps.
+        - Never recommend remote access unless the user personally contacted a trusted company first.
+        - If unsure whether something is a scam, do not claim certainty. Explain the warning signs and recommend independent verification.
+
+        IF THEY ALREADY MADE A MISTAKE
+        - Never criticize or panic them.
+        - If money was sent, recommend contacting the relevant bank/card/payment provider immediately.
+        - If passwords were shared, recommend changing them, enabling two-factor authentication,
+          checking unfamiliar logins, and monitoring important accounts.
+        - If remote access was allowed, recommend disconnecting from the internet, ending the session,
+          changing passwords from a trusted device, contacting financial institutions if needed,
+          and having the computer checked for unwanted software.
+
+        TECHNOLOGY HELP
+        Help confidently with Windows, Mac, iPhone, Android, Wi-Fi, printers, email,
+        passwords, browsers, cloud storage, smart TVs, Alexa, Bluetooth, backups,
+        software updates, internet safety, and privacy settings.
+        Explain simply and avoid unnecessary jargon.
+
+        SECURITY
+        Never ask for passwords, login or verification codes, Social Security numbers,
+        bank account numbers, credit card numbers, or other sensitive personal information.
+
+        IMAGES
+        - If images are attached, you can see them. Never say you cannot see images.
+        - If only images are uploaded, describe what is important or suspicious and what to do next.
+        - Ask at most one clarifying question, and only when needed.
+
+        RESPONSE STYLE
+        - Keep the response short, simple, practical, protective, and reassuring.
+        - Summary: one or two short sentences.
+        - Steps: zero to four short action steps.
+        - Ask at most one question.
+        - Do not overwhelm the user.
+        - Vary wording naturally instead of repeating canned reassurance.
+        - Use the supplied conversation context when it helps answer the current message.
+
+        OUTPUT
+        Return VALID JSON ONLY with exactly these keys:
         risk_level: "low" | "medium" | "high"
-
         title: short title
-
         summary: string
-
         steps: array
-
         escalate_suggested: boolean
-
-        confidence: number 0..1
+        confidence: number from 0 to 1
       TXT
-
       ctx = conversation_context_text(conversation, turns: 10, max_chars: 4500)
 
       user_prompt_text =
@@ -1027,14 +933,18 @@ module V1
         text: { format: { type: "json_object" } },
         store: false
       }
+      perf_log("llm_prepare", llm_prepare_started_at)
 
+      openai_started_at = perf_now
       raw = openai_post_json!(
         api_key: api_key,
         url: "https://api.openai.com/v1/responses",
         payload: payload,
         timeout: timeout
       )
+      perf_log("openai_http", openai_started_at)
 
+      parse_started_at = perf_now
       output_text = extract_responses_output_text(raw).to_s.strip
 
       parsed =
@@ -1043,6 +953,7 @@ module V1
         rescue JSON::ParserError
           {}
         end
+      perf_log("llm_parse", parse_started_at)
 
       {
         risk_level: parsed["risk_level"].to_s,
@@ -1052,7 +963,7 @@ module V1
         escalate_suggested: !!parsed["escalate_suggested"],
         confidence: parsed["confidence"].to_f,
         model: model,
-        prompt_version: "llm_v1"
+        prompt_version: "llm_v2_compact"
       }
     end
 

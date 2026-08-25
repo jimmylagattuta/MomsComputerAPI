@@ -69,6 +69,12 @@ module AskMom
       CONFIG.fetch(tier_for_user(user))
     end
 
+    # Use when the caller has already resolved the user's tier.
+    # This avoids unnecessarily running tier/subscription checks again.
+    def self.for_tier(tier)
+      CONFIG.fetch(tier.to_sym)
+    end
+
     def self.tier_for_user(user)
       return :guest unless user
       return :admin if admin?(user)
