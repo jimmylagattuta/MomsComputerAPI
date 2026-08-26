@@ -34,7 +34,13 @@ class User < ApplicationRecord
   end
 
   def support_subscription_active?
-    subscriptions.where(status: "active").exists?
+    subscriptions
+      .where(status: "active")
+      .where(
+        "current_period_end IS NULL OR current_period_end > ?",
+        Time.current
+      )
+      .exists?
   end
 
   def support_calls_unlimited?
