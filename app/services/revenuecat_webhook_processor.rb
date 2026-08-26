@@ -37,32 +37,19 @@ class RevenuecatWebhookProcessor
   def call
     ActiveRecord::Base.transaction do
       revenuecat_event = create_revenuecat_event!
-
       customer_link = upsert_customer_link!
 
-      sync_anonymous_customer_links!(
-        customer_link
-      )
+      sync_anonymous_customer_links!
 
-      user =
-        revenuecat_event.user ||
-        customer_link&.user
+      user = revenuecat_event.user || customer_link&.user
 
-      if user &&
-         revenuecat_event.user_id.blank?
-
-        revenuecat_event.update!(
-          user: user
-        )
+      if user && revenuecat_event.user_id.blank?
+        revenuecat_event.update!(user: user)
       end
 
       return revenuecat_event unless user
 
-      subscription =
-        upsert_subscription!(
-          user,
-          revenuecat_event
-        )
+      subscription = upsert_subscription!(user, revenuecat_event)
 
       create_subscription_transaction!(
         user,
@@ -81,10 +68,6 @@ class RevenuecatWebhookProcessor
 
   private
 
-  # ============================================================
-  # RevenueCat event
-  # ============================================================
-
   def create_revenuecat_event!
     revenuecat_event =
       RevenuecatEvent.find_or_initialize_by(
@@ -92,17 +75,13 @@ class RevenuecatWebhookProcessor
       )
 
     revenuecat_event.assign_attributes(
-      user:
-        revenuecat_event.user ||
-        find_user,
-
+      user: revenuecat_event.user || find_user,
       event_type: event_type,
       app_user_id: app_user_id,
       product_id: product_id,
       entitlement_key: entitlement_key,
       transaction_id: transaction_id,
-      original_transaction_id:
-        original_transaction_id,
+      original_transaction_id: original_transaction_id,
       store: store,
       environment: environment,
       price_cents: price_cents,
@@ -113,41 +92,28 @@ class RevenuecatWebhookProcessor
     )
 
     revenuecat_event.save!
-
     revenuecat_event
   end
-
-  # ============================================================
-  # RevenueCat customer links
-  # ============================================================
 
   def upsert_customer_link!
     return nil if app_user_id.blank?
 
     link =
-      RevenuecatCustomerLink
-        .find_or_initialize_by(
-          app_user_id: app_user_id
-        )
+      RevenuecatCustomerLink.find_or_initialize_by(
+        app_user_id: app_user_id
+      )
 
-    resolved_user =
-      find_user
+    resolved_user = find_user
 
     link.assign_attributes(
-      user:
-        resolved_user ||
-        link.user,
-
+      user: resolved_user || link.user,
       original_app_user_id:
         revenuecat_original_app_user_id.presence ||
         link.original_app_user_id,
-
       status:
         customer_link_status(
-          resolved_user ||
-          link.user
+          resolved_user || link.user
         ),
-
       last_event_id: event_id,
       last_event_type: event_type,
       product_id: product_id,
@@ -158,70 +124,55 @@ class RevenuecatWebhookProcessor
     )
 
     link.save!
-
     link
   end
 
-  # Keep RevenueCat's anonymous identities synchronized with the
-  # authoritative webhook state.
-  #
-  # RevenueCat can deliver a webhook whose primary app_user_id is
-  # no longer the anonymous ID that originally made the purchase.
+  # RevenueCat can send a signed-in Rails user as app_user_id while
+  # also supplying one or more anonymous RevenueCat aliases.
   #
   # Example:
   #
-  #   app_user_id:
-  #     "137"
-  #
-  #   original_app_user_id:
-  #     "$RCAnonymousID:abc123"
+  #   app_user_id: "137"
   #
   #   aliases:
   #     [
+  #       "137",
   #       "$RCAnonymousID:abc123",
-  #       "137"
+  #       "$RCAnonymousID:def456"
   #     ]
   #
-  # The mobile app may later identify itself using the anonymous
-  # customer and/or a new anonymous alias. We therefore preserve an
-  # authoritative RevenuecatCustomerLink for each RevenueCat
-  # anonymous identity represented by the webhook.
+  # The primary "137" row belongs to the Rails user.
   #
-  # We intentionally only synchronize identities supplied by
-  # RevenueCat itself. A locally remembered pending guest link is not
-  # automatically considered Premium.
-  def sync_anonymous_customer_links!(
-    primary_link
-  )
-    anonymous_ids =
-      revenuecat_anonymous_identity_ids
+  # The anonymous aliases must remain separate anonymous shadow rows.
+  # They are what logged-out/public flows use to prove that an
+  # anonymous RevenueCat customer currently has Premium.
+  #
+  # Do NOT inherit the primary row's user onto these aliases.
+  def sync_anonymous_customer_links!
+    anonymous_ids = revenuecat_anonymous_identity_ids
 
     return if anonymous_ids.empty?
 
     anonymous_ids.each do |anonymous_id|
       link =
-        RevenuecatCustomerLink
-          .find_or_initialize_by(
-            app_user_id: anonymous_id
-          )
-
-      # Preserve an already-attached user if one exists.
-      resolved_user =
-        link.user ||
-        primary_link&.user ||
-        find_user
+        RevenuecatCustomerLink.find_or_initialize_by(
+          app_user_id: anonymous_id
+        )
 
       link.assign_attributes(
-        user: resolved_user,
+        # Anonymous RevenueCat identity rows intentionally stay
+        # anonymous even when the webhook's primary app_user_id is
+        # a signed-in Rails user.
+        #
+        # This also repairs rows previously polluted by inheriting
+        # the primary link's user_id.
+        user: nil,
 
         original_app_user_id:
           revenuecat_original_app_user_id.presence ||
           anonymous_id,
 
-        status:
-          customer_link_status(
-            resolved_user
-          ),
+        status: anonymous_customer_link_status,
 
         last_event_id: event_id,
         last_event_type: event_type,
@@ -262,49 +213,41 @@ class RevenuecatWebhookProcessor
     value.is_a?(Array) ? value : []
   end
 
-  def revenuecat_anonymous_id?(
-    value
-  )
+  def revenuecat_anonymous_id?(value)
     value
       .to_s
-      .start_with?(
-        "$RCAnonymousID:"
-      )
+      .start_with?("$RCAnonymousID:")
   end
 
-  def customer_link_status(
-    user
-  )
-    base =
-      if active_event? ||
-         cancel_event?
-
-        "active"
-      elsif billing_issue_event?
-
-        "billing_issue"
-      elsif expiration_event?
-
-        "expired"
-      else
-        "unknown"
-      end
+  def customer_link_status(user)
+    base = customer_link_status_base
 
     user.present? ?
       "linked_#{base}" :
       "anonymous_#{base}"
   end
 
-  # ============================================================
-  # Subscription
-  # ============================================================
+  def anonymous_customer_link_status
+    "anonymous_#{customer_link_status_base}"
+  end
+
+  def customer_link_status_base
+    if active_event? || cancel_event?
+      "active"
+    elsif billing_issue_event?
+      "billing_issue"
+    elsif expiration_event?
+      "expired"
+    else
+      "unknown"
+    end
+  end
 
   def upsert_subscription!(
     user,
     revenuecat_event
   )
-    subscription =
-      find_subscription(user)
+    subscription = find_subscription(user)
 
     subscription.assign_attributes(
       user: user,
@@ -328,33 +271,22 @@ class RevenuecatWebhookProcessor
       store: store,
       environment: environment,
       transaction_id: transaction_id,
-      original_transaction_id:
-        original_transaction_id,
+      original_transaction_id: original_transaction_id,
       price_cents: price_cents,
       currency: currency,
       billing_period: billing_period,
       current_period_start: purchased_at,
       current_period_end: expiration_at,
-      cancel_at_period_end:
-        cancel_at_period_end?,
-      cancelled_at:
-        cancelled_at_value,
-      billing_issue_at:
-        billing_issue_at_value,
-      expired_at:
-        expired_at_value,
-      last_validated_at:
-        Time.current
+      cancel_at_period_end: cancel_at_period_end?,
+      cancelled_at: cancelled_at_value,
+      billing_issue_at: billing_issue_at_value,
+      expired_at: expired_at_value,
+      last_validated_at: Time.current
     )
 
     subscription.save!
-
     subscription
   end
-
-  # ============================================================
-  # Subscription transactions
-  # ============================================================
 
   def create_subscription_transaction!(
     user,
@@ -365,24 +297,19 @@ class RevenuecatWebhookProcessor
     return if transaction_id.blank?
 
     return if SubscriptionTransaction.exists?(
-      transaction_id:
-        transaction_id
+      transaction_id: transaction_id
     )
 
     SubscriptionTransaction.create!(
       user: user,
       subscription: subscription,
-      revenuecat_event:
-        revenuecat_event,
+      revenuecat_event: revenuecat_event,
       provider: "revenuecat",
       event_type: event_type,
       product_id: product_id,
-      entitlement_key:
-        entitlement_key,
-      transaction_id:
-        transaction_id,
-      original_transaction_id:
-        original_transaction_id,
+      entitlement_key: entitlement_key,
+      transaction_id: transaction_id,
+      original_transaction_id: original_transaction_id,
       store: store,
       environment: environment,
       price_cents: price_cents,
@@ -390,10 +317,6 @@ class RevenuecatWebhookProcessor
       purchased_at: purchased_at
     )
   end
-
-  # ============================================================
-  # Entitlement
-  # ============================================================
 
   def upsert_entitlement!(
     user,
@@ -410,40 +333,23 @@ class RevenuecatWebhookProcessor
         source: "revenuecat"
       )
 
-    entitlement.enabled =
-      entitlement_enabled?
-
-    entitlement.expires_at =
-      expiration_at
-
+    entitlement.enabled = entitlement_enabled?
+    entitlement.expires_at = expiration_at
     entitlement.save!
 
     entitlement
   end
 
-  # ============================================================
-  # User resolution
-  # ============================================================
-
   def find_user
     return nil if app_user_id.blank?
 
-    # Signed-in RevenueCat customers use Rails User.id as the
-    # RevenueCat app_user_id.
-    if app_user_id
-         .to_s
-         .match?(/\A\d+\z/)
-
-      user =
-        User.find_by(
-          id: app_user_id
-        )
-
+    # Signed-in RevenueCat users use our Rails User.id as app_user_id.
+    if app_user_id.to_s.match?(/\A\d+\z/)
+      user = User.find_by(id: app_user_id)
       return user if user
     end
 
-    # Anonymous RevenueCat customers may already have been linked
-    # to a Rails user through an earlier login/signup flow.
+    # Anonymous RevenueCat users can be linked later.
     link =
       RevenuecatCustomerLink.find_by(
         app_user_id: app_user_id
@@ -462,21 +368,14 @@ class RevenuecatWebhookProcessor
     link&.user
   end
 
-  # ============================================================
-  # Plan / subscription lookup
-  # ============================================================
-
   def find_plan
     Plan.find_by(
-      provider_product_id:
-        product_id
+      provider_product_id: product_id
     ) ||
       Plan.first
   end
 
-  def find_subscription(
-    user
-  )
+  def find_subscription(user)
     Subscription.find_or_initialize_by(
       user: user,
       provider: "revenuecat",
@@ -490,10 +389,6 @@ class RevenuecatWebhookProcessor
       product_id: product_id
     )
   end
-
-  # ============================================================
-  # RevenueCat event fields
-  # ============================================================
 
   def event_id
     event["id"].presence ||
@@ -513,12 +408,8 @@ class RevenuecatWebhookProcessor
   end
 
   def revenuecat_original_app_user_id
-    event[
-      "original_app_user_id"
-    ].presence ||
-      event[
-        "originalAppUserId"
-      ].presence
+    event["original_app_user_id"].presence ||
+      event["originalAppUserId"].presence
   end
 
   def product_id
@@ -528,31 +419,19 @@ class RevenuecatWebhookProcessor
 
   def entitlement_key
     event["entitlement_id"].presence ||
-      event[
-        "entitlement_key"
-      ].presence ||
-      event[
-        "entitlementKey"
-      ].presence ||
+      event["entitlement_key"].presence ||
+      event["entitlementKey"].presence ||
       "premium"
   end
 
   def transaction_id
-    event[
-      "transaction_id"
-    ].presence ||
-      event[
-        "transactionId"
-      ].presence
+    event["transaction_id"].presence ||
+      event["transactionId"].presence
   end
 
   def original_transaction_id
-    event[
-      "original_transaction_id"
-    ].presence ||
-      event[
-        "originalTransactionId"
-      ].presence
+    event["original_transaction_id"].presence ||
+      event["originalTransactionId"].presence
   end
 
   def store
@@ -565,26 +444,16 @@ class RevenuecatWebhookProcessor
 
   def currency
     event["currency"].presence ||
-      event[
-        "price_currency"
-      ].presence ||
-      event[
-        "currency_code"
-      ].presence
+      event["price_currency"].presence ||
+      event["currency_code"].presence
   end
-
-  # ============================================================
-  # Price
-  # ============================================================
 
   def price_cents
     cents =
       event[
         "price_in_purchased_currency_cents"
       ].presence ||
-      event[
-        "price_cents"
-      ].presence
+      event["price_cents"].presence
 
     return cents.to_i if cents.present?
 
@@ -596,14 +465,8 @@ class RevenuecatWebhookProcessor
 
     return nil if price.blank?
 
-    (
-      price.to_d * 100
-    ).round
+    (price.to_d * 100).round
   end
-
-  # ============================================================
-  # Dates
-  # ============================================================
 
   def purchased_at
     timestamp_from_event(
@@ -623,10 +486,6 @@ class RevenuecatWebhookProcessor
     )
   end
 
-  # ============================================================
-  # Billing period
-  # ============================================================
-
   def billing_period
     return "yearly" if product_id
       .to_s
@@ -640,10 +499,6 @@ class RevenuecatWebhookProcessor
 
     nil
   end
-
-  # ============================================================
-  # Subscription status
-  # ============================================================
 
   def subscription_status
     if active_event?
@@ -686,10 +541,6 @@ class RevenuecatWebhookProcessor
       cancel_event?
   end
 
-  # ============================================================
-  # Event classification
-  # ============================================================
-
   def revenue_event?
     REVENUE_EVENT_TYPES.include?(
       event_type
@@ -720,34 +571,22 @@ class RevenuecatWebhookProcessor
     )
   end
 
-  # ============================================================
-  # Timestamp parsing
-  # ============================================================
-
-  def timestamp_from_event(
-    *keys
-  )
+  def timestamp_from_event(*keys)
     keys.each do |key|
-      value =
-        event[key]
+      value = event[key]
 
       next if value.blank?
 
-      if key.end_with?(
-        "_ms"
-      )
+      if key.end_with?("_ms")
         return Time.at(
-          value.to_i /
-          1000.0
+          value.to_i / 1000.0
         )
       end
 
       return Time.zone.parse(
         value.to_s
       )
-    rescue ArgumentError,
-           TypeError
-
+    rescue ArgumentError, TypeError
       next
     end
 
