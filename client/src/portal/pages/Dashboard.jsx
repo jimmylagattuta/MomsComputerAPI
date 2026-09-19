@@ -16,6 +16,7 @@ import RecentEventsPanel from "../components/RecentEventsPanel";
 import CancelledUsersPanel from "../components/CancelledUsersPanel";
 import ExpiredUsersPanel from "../components/ExpiredUsersPanel";
 import WebhookAuditPanel from "../components/WebhookAuditPanel";
+import TextMomPanel from "../components/TextMomPanel";
 
 export default function Dashboard() {
   const navigate = useNavigate();
@@ -38,7 +39,8 @@ export default function Dashboard() {
   const [activePanel, setActivePanel] = useState("users");
   const [pendingScrollTarget, setPendingScrollTarget] = useState(null);
 
-  const showActivePanelHeader = activePanel !== "revenue_overview";
+  const showActivePanelHeader =
+    activePanel !== "revenue_overview" && activePanel !== "text_mom";
 
   useEffect(() => {
     const token = localStorage.getItem("portalToken");
@@ -386,6 +388,8 @@ export default function Dashboard() {
       ) : null}
 
       {activePanel === "transactions" ? <TransactionsPanel /> : null}
+
+      {activePanel === "text_mom" ? <TextMomPanel /> : null}
 
       {activePanel === "billing_issues" && selectedBillingIssue ? (
         <BillingIssueUserDetail

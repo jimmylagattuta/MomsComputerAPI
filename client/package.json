@@ -5,6 +5,7 @@
   "homepage": "/portal",
   "dependencies": {
     "@loadable/component": "^5.15.3",
+    "@rails/actioncable": "^7.2.302",
     "@testing-library/jest-dom": "^5.16.5",
     "@testing-library/react": "^13.4.0",
     "axios": "^1.8.4",

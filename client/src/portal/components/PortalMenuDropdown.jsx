@@ -15,6 +15,11 @@ const PANEL_GROUPS = [
         label: "Subscribers",
         emoji: "✅",
       },
+      {
+        panelName: "text_mom",
+        label: "Text Mom",
+        emoji: "💬",
+      },
     ],
   },
   {
