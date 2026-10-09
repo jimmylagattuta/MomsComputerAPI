@@ -1,3 +1,4 @@
+
 Rails.application.routes.draw do
   get "public_pages/sms_consent"
   get "/sms-consent", to: "public_pages#sms_consent"
@@ -18,21 +19,14 @@ Rails.application.routes.draw do
       post :link_customer, to: "customers#link"
       get  :customer_status, to: "customers#status"
 
-      # New guest RevenueCat customer routes
-      #
-      # remember_guest_customer:
-      # Logged-out app saves guest_install_id + anonymous RevenueCat app_user_id.
-      #
-      # attach_guest_customer:
-      # After signup/login, authenticated user attaches the saved guest customer.
+      # Guest RevenueCat customer routes
       post :remember_guest_customer, to: "guest_customers#remember"
       post :attach_guest_customer,   to: "guest_customers#attach"
     end
 
     post "devices/register", to: "devices#register"
 
-    # Frontend diagnostic reports from Paywall / subscription debugging.
-    # Works for both signed-in users and guests.
+    # Frontend diagnostic reports
     post "debug_reports", to: "debug_reports#create"
 
     resources :support_calls, only: [:create]
@@ -46,11 +40,16 @@ Rails.application.routes.draw do
     namespace :support do
       resources :text_threads, only: [:index, :show, :update] do
         resources :messages, only: [:index, :create], controller: "text_messages"
+
         post :assign, on: :member
         post :close,  on: :member
         post :block,  on: :member
       end
     end
+
+    # Customer Gift Code Redemption
+    # Authenticated users can redeem a code for Premium access.
+    post "gift_codes/redeem", to: "gift_codes#redeem"
 
     namespace :admin do
       get "dashboard", to: "dashboard#show"
@@ -60,11 +59,10 @@ Rails.application.routes.draw do
         get :recent_events,       to: "/v1/admin/billing#recent_events"
         get :recent_transactions, to: "/v1/admin/billing#recent_transactions"
 
-        # Frontend-friendly alias for the transaction table dropdown item.
-        # This points to the same controller action as recent_transactions.
-        get :transactions,        to: "/v1/admin/billing#recent_transactions"
+        # Frontend-friendly transaction table alias
+        get :transactions, to: "/v1/admin/billing#recent_transactions"
 
-        get :subscribers,         to: "/v1/admin/billing#subscribers"
+        get :subscribers, to: "/v1/admin/billing#subscribers"
       end
 
       resources :users, only: [:index, :show, :update] do
@@ -80,6 +78,12 @@ Rails.application.routes.draw do
 
       resources :subscriptions, only: [:index, :show, :update]
       resources :support_threads, only: [:index, :show]
+
+      # Gift Code Manager
+      # Admin-only endpoints for generating, listing and revoking codes.
+      resources :gift_codes, only: [:index, :create] do
+        post :revoke, on: :member
+      end
     end
 
     get    "me", to: "me#show"

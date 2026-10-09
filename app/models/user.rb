@@ -1,3 +1,4 @@
+
 class User < ApplicationRecord
   has_secure_password
 
@@ -33,6 +34,7 @@ class User < ApplicationRecord
     current_support_call_cycle(time).calls_remaining
   end
 
+  # Existing paid subscription access.
   def support_subscription_active?
     subscriptions
       .where(status: "active")
@@ -43,8 +45,30 @@ class User < ApplicationRecord
       .exists?
   end
 
+  # Gift codes grant Premium independently of paid subscriptions.
+  # Only successfully confirmed, unexpired gifts count.
+  def active_gift_access?
+    GiftCode
+      .where(
+        redeemed_by_id: id,
+        grant_status: "confirmed"
+      )
+      .where(
+        "expires_at > ?",
+        Time.current
+      )
+      .exists?
+  end
+
+  # Premium can come from either a paid subscription or a gift.
+  # An expired gift cannot disable an active paid subscription.
+  def premium_access?
+    support_subscription_active? || active_gift_access?
+  end
+
+  # Administrators and Premium users have unlimited support calls.
   def support_calls_unlimited?
-    %w[admin super_admin].include?(role.to_s) || support_subscription_active?
+    %w[admin super_admin].include?(role.to_s) || premium_access?
   end
 
   def active_devices
@@ -65,7 +89,8 @@ class User < ApplicationRecord
     unusable_password = SecureRandom.alphanumeric(32)
 
     transaction do
-      # Remove registered mobile devices / push tokens so this account can no longer receive app pushes.
+      # Remove registered mobile devices / push tokens so this account
+      # can no longer receive app pushes.
       devices.destroy_all if respond_to?(:devices)
 
       update!(

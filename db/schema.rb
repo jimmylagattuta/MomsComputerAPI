@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[7.2].define(version: 2026_07_03_003608) do
+ActiveRecord::Schema[7.2].define(version: 2026_10_09_194857) do
   create_table "active_storage_attachments", force: :cascade do |t|
     t.string "name", null: false
     t.string "record_type", null: false
@@ -135,6 +135,24 @@ ActiveRecord::Schema[7.2].define(version: 2026_07_03_003608) do
     t.datetime "updated_at", null: false
     t.index ["conversation_id"], name: "index_escalation_tickets_on_conversation_id"
     t.index ["user_id"], name: "index_escalation_tickets_on_user_id"
+  end
+
+  create_table "gift_codes", force: :cascade do |t|
+    t.string "code", null: false
+    t.string "duration", null: false
+    t.bigint "redeemed_by_id"
+    t.datetime "redeemed_at"
+    t.datetime "expires_at"
+    t.datetime "revoked_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.string "revenuecat_app_user_id"
+    t.datetime "redemption_started_at"
+    t.string "grant_status"
+    t.index ["code"], name: "index_gift_codes_on_code", unique: true
+    t.index ["grant_status"], name: "index_gift_codes_on_grant_status"
+    t.index ["redeemed_by_id"], name: "index_gift_codes_on_redeemed_by_id"
+    t.index ["revenuecat_app_user_id"], name: "index_gift_codes_on_revenuecat_app_user_id"
   end
 
   create_table "messages", force: :cascade do |t|

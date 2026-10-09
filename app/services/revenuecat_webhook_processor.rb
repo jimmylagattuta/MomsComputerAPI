@@ -1,4 +1,4 @@
-# app/services/revenuecat_webhook_processor.rb
+
 # frozen_string_literal: true
 
 class RevenuecatWebhookProcessor
@@ -37,6 +37,19 @@ class RevenuecatWebhookProcessor
   def call
     ActiveRecord::Base.transaction do
       revenuecat_event = create_revenuecat_event!
+
+      # Promotional entitlements are gifts, not paid purchases.
+      # Record the webhook for auditing, but do not allow it
+      # to create or modify paid subscription records.
+      if promotional_event?
+        Rails.logger.info(
+          "[RevenueCat] Promotional event recorded " \
+          "event_id=#{event_id} app_user_id=#{app_user_id}"
+        )
+
+        return revenuecat_event
+      end
+
       customer_link = upsert_customer_link!
 
       sync_anonymous_customer_links!
@@ -49,7 +62,10 @@ class RevenuecatWebhookProcessor
 
       return revenuecat_event unless user
 
-      subscription = upsert_subscription!(user, revenuecat_event)
+      subscription = upsert_subscription!(
+        user,
+        revenuecat_event
+      )
 
       create_subscription_transaction!(
         user,
@@ -127,27 +143,13 @@ class RevenuecatWebhookProcessor
     link
   end
 
-  # RevenueCat can send a signed-in Rails user as app_user_id while
-  # also supplying one or more anonymous RevenueCat aliases.
+  # RevenueCat can send a signed-in Rails user as app_user_id
+  # while also supplying anonymous RevenueCat aliases.
   #
-  # Example:
-  #
-  #   app_user_id: "137"
-  #
-  #   aliases:
-  #     [
-  #       "137",
-  #       "$RCAnonymousID:abc123",
-  #       "$RCAnonymousID:def456"
-  #     ]
-  #
-  # The primary "137" row belongs to the Rails user.
-  #
-  # The anonymous aliases must remain separate anonymous shadow rows.
-  # They are what logged-out/public flows use to prove that an
-  # anonymous RevenueCat customer currently has Premium.
-  #
-  # Do NOT inherit the primary row's user onto these aliases.
+  # The primary signed-in row belongs to the Rails user.
+  # Anonymous aliases must remain separate anonymous rows.
+  # Do not inherit the primary row's user onto aliases.
+
   def sync_anonymous_customer_links!
     anonymous_ids = revenuecat_anonymous_identity_ids
 
@@ -160,20 +162,11 @@ class RevenuecatWebhookProcessor
         )
 
       link.assign_attributes(
-        # Anonymous RevenueCat identity rows intentionally stay
-        # anonymous even when the webhook's primary app_user_id is
-        # a signed-in Rails user.
-        #
-        # This also repairs rows previously polluted by inheriting
-        # the primary link's user_id.
         user: nil,
-
         original_app_user_id:
           revenuecat_original_app_user_id.presence ||
           anonymous_id,
-
         status: anonymous_customer_link_status,
-
         last_event_id: event_id,
         last_event_type: event_type,
         product_id: product_id,
@@ -243,29 +236,20 @@ class RevenuecatWebhookProcessor
     end
   end
 
-  def upsert_subscription!(
-    user,
-    revenuecat_event
-  )
+  def upsert_subscription!(user, revenuecat_event)
     subscription = find_subscription(user)
 
     subscription.assign_attributes(
       user: user,
       plan: find_plan,
       provider: "revenuecat",
-
       provider_subscription_id:
         original_transaction_id.presence ||
         transaction_id,
-
       status: subscription_status,
-
-      revenuecat_app_user_id:
-        app_user_id,
-
+      revenuecat_app_user_id: app_user_id,
       revenuecat_original_app_user_id:
         revenuecat_original_app_user_id,
-
       product_id: product_id,
       entitlement_key: entitlement_key,
       store: store,
@@ -318,10 +302,7 @@ class RevenuecatWebhookProcessor
     )
   end
 
-  def upsert_entitlement!(
-    user,
-    revenuecat_event
-  )
+  def upsert_entitlement!(user, revenuecat_event)
     key =
       entitlement_key.presence ||
       "premium"
@@ -343,13 +324,13 @@ class RevenuecatWebhookProcessor
   def find_user
     return nil if app_user_id.blank?
 
-    # Signed-in RevenueCat users use our Rails User.id as app_user_id.
+    # Signed-in RevenueCat users use Rails User.id.
     if app_user_id.to_s.match?(/\A\d+\z/)
       user = User.find_by(id: app_user_id)
       return user if user
     end
 
-    # Anonymous RevenueCat users can be linked later.
+    # Anonymous RevenueCat users may be linked later.
     link =
       RevenuecatCustomerLink.find_by(
         app_user_id: app_user_id
@@ -421,6 +402,7 @@ class RevenuecatWebhookProcessor
     event["entitlement_id"].presence ||
       event["entitlement_key"].presence ||
       event["entitlementKey"].presence ||
+      event["entitlement_ids"]&.first.presence ||
       "premium"
   end
 
@@ -569,6 +551,12 @@ class RevenuecatWebhookProcessor
     EXPIRATION_EVENT_TYPES.include?(
       event_type
     )
+  end
+
+  # Promotional RevenueCat grants must never be counted
+  # as App Store or Google Play subscription revenue.
+  def promotional_event?
+    store.to_s.upcase == "PROMOTIONAL"
   end
 
   def timestamp_from_event(*keys)
