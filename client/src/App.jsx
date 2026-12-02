@@ -4,6 +4,7 @@ import PortalLayout from "./portal/PortalLayout";
 import Dashboard from "./portal/pages/Dashboard";
 import Login from "./portal/pages/Login";
 import UserShow from "./portal/pages/UserShow";
+import DeleteAccount from "./portal/pages/DeleteAccount";
 
 export default function App() {
   return (
@@ -13,6 +14,7 @@ export default function App() {
         <Route path="login" element={<Login />} />
         <Route path="dashboard" element={<Dashboard />} />
         <Route path="users/:id" element={<UserShow />} />
+        <Route path="delete-account" element={<DeleteAccount />} />
       </Route>
 
       <Route path="*" element={<Navigate to="/login" replace />} />

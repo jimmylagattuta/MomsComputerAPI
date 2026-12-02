@@ -1,0 +1,12 @@
+{
+  "expo": {
+    "extra": {
+      "eas": {
+        "projectId": "702de62a-ffa0-466b-af1d-568d5d121b8b"
+      }
+    },
+    "ios": {
+      "bundleIdentifier": "com.jimmylagattuta.momscomputerportalbuild"
+    }
+  }
+}
