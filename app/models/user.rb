@@ -85,14 +85,27 @@ class User < ApplicationRecord
 
   def delete_account!
     now = Time.current
-    deleted_email = "deleted-user-#{id}-#{SecureRandom.hex(8)}@deleted.momscomputer.local"
+
+    deleted_email =
+      "deleted-user-#{id}-#{SecureRandom.hex(8)}@deleted.momscomputer.local"
+
     unusable_password = SecureRandom.alphanumeric(32)
 
     transaction do
-      # Remove registered mobile devices / push tokens so this account
-      # can no longer receive app pushes.
+      # Delete Ask Mom AI conversations and their messages.
+      # Existing dependent: :destroy associations also remove
+      # associated message attachment records.
+      conversations.destroy_all
+
+      # Delete Text Mom support threads and their messages.
+      # Existing dependent: :destroy associations handle
+      # the associated support message records.
+      support_text_threads.destroy_all
+
+      # Remove registered mobile devices and push tokens.
       devices.destroy_all if respond_to?(:devices)
 
+      # Anonymize and deactivate the account.
       update!(
         email: deleted_email,
         first_name: nil,
@@ -136,7 +149,6 @@ class User < ApplicationRecord
 
   def valid_password_reset_token?(raw_token)
     return false if password_reset_token_digest.blank?
-    return false if password_reset_sent_at.blank?
     return false if password_reset_sent_at < RESET_PASSWORD_TOKEN_TTL.ago
 
     ActiveSupport::SecurityUtils.secure_compare(
