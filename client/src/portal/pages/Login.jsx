@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 
+const DEBUG_MODE = false;
+
 const LOGO_URL =
   "https://res.cloudinary.com/djtsuktwb/image/upload/v1769703507/ChatGPT_Image_Jan_29_2026_08_00_07_AM_1_3_gtqeo8.jpg";
 
@@ -21,6 +23,8 @@ export default function Login() {
   }, [email, password, isLoading]);
 
   const debugLog = (label, payload = null) => {
+    if (!DEBUG_MODE) return;
+
     console.log(`🧪 [PORTAL LOGIN] ${label}`, payload || "");
   };
 
@@ -29,10 +33,10 @@ export default function Login() {
     const browserPassword = passwordRef.current?.value || "";
 
     debugLog("syncAutofilledFields", {
-      browserEmail,
-      browserPasswordLength: browserPassword.length,
-      stateEmail: email,
-      statePasswordLength: password.length,
+      hasBrowserEmail: Boolean(browserEmail),
+      hasBrowserPassword: Boolean(browserPassword),
+      hasStateEmail: Boolean(email),
+      hasStatePassword: Boolean(password),
     });
 
     if (browserEmail && browserEmail !== email) {
@@ -46,7 +50,6 @@ export default function Login() {
 
   useEffect(() => {
     debugLog("Login component mounted", {
-      locationHref: window.location.href,
       origin: window.location.origin,
       pathname: window.location.pathname,
       loginUrl: LOGIN_URL,
@@ -123,12 +126,8 @@ export default function Login() {
     const trimmedPassword = browserPassword.trim();
 
     debugLog("Read form values", {
-      browserEmail,
-      trimmedEmail,
-      browserPasswordLength: browserPassword.length,
-      trimmedPasswordLength: trimmedPassword.length,
-      stateEmail: email,
-      statePasswordLength: password.length,
+      hasEmail: Boolean(trimmedEmail),
+      hasPassword: Boolean(trimmedPassword),
     });
 
     setEmail(browserEmail);
@@ -154,18 +153,15 @@ export default function Login() {
     debugLog("About to send fetch", {
       loginUrl: LOGIN_URL,
       fullBrowserResolvedUrl: new URL(LOGIN_URL, window.location.origin).href,
-      requestBodyPreview: {
-        user: {
-          email: requestBody.user.email,
-          passwordLength: requestBody.user.password.length,
-        },
-      },
+      hasEmail: Boolean(requestBody.user.email),
+      hasPassword: Boolean(requestBody.user.password),
     });
 
     setError("");
     setIsLoading(true);
 
     const controller = new AbortController();
+
     const timeoutId = setTimeout(() => {
       debugLog("Fetch timeout hit after 10 seconds; aborting request");
       controller.abort();
@@ -194,24 +190,22 @@ export default function Login() {
 
       const responseText = await response.text();
 
-      debugLog("Raw response text", {
-        responseText,
-      });
-
       let data = null;
 
       try {
         data = responseText ? JSON.parse(responseText) : null;
       } catch (jsonError) {
         debugLog("Response was not valid JSON", {
-          jsonErrorMessage: jsonError.message,
-          responseText,
+          responseLength: responseText.length,
         });
 
         data = null;
       }
 
-      debugLog("Parsed response data", data);
+      debugLog("Parsed response data", {
+        hasData: Boolean(data),
+        hasToken: Boolean(data?.token),
+      });
 
       if (!response.ok) {
         throw new Error(extractErrorMessage(data, response));
@@ -222,9 +216,7 @@ export default function Login() {
       }
 
       debugLog("Login succeeded; saving token and redirecting", {
-        userId: data.user?.id,
-        email: data.user?.email,
-        role: data.user?.role,
+        hasUser: Boolean(data.user),
       });
 
       localStorage.setItem("portalToken", data.token);
@@ -239,8 +231,6 @@ export default function Login() {
 
       debugLog("Fetch/login crashed", {
         name: err.name,
-        message: err.message,
-        stack: err.stack,
       });
 
       if (err.name === "AbortError") {
@@ -260,6 +250,8 @@ export default function Login() {
   };
 
   const handleDebugDirectBrowserProbe = async () => {
+    if (!DEBUG_MODE) return;
+
     debugLog("Manual debug probe clicked");
 
     try {
@@ -408,7 +400,10 @@ export default function Login() {
             Sign in to access the Mom&apos;s Computer admin portal.
           </p>
 
-          <form onSubmit={handleSubmit} style={{ display: "grid", gap: "14px" }}>
+          <form
+            onSubmit={handleSubmit}
+            style={{ display: "grid", gap: "14px" }}
+          >
             <input
               ref={emailRef}
               type="email"
@@ -440,8 +435,12 @@ export default function Login() {
 
               <button
                 type="button"
-                aria-label={showPassword ? "Hide password" : "Show password"}
-                title={showPassword ? "Hide password" : "Show password"}
+                aria-label={
+                  showPassword ? "Hide password" : "Show password"
+                }
+                title={
+                  showPassword ? "Hide password" : "Show password"
+                }
                 onClick={() => {
                   syncAutofilledFields();
                   setShowPassword((currentValue) => !currentValue);
@@ -506,13 +505,15 @@ export default function Login() {
               </span>
             </button>
 
-            <button
-              type="button"
-              onClick={handleDebugDirectBrowserProbe}
-              style={debugButtonStyle}
-            >
-              Debug API Probe
-            </button>
+            {DEBUG_MODE && (
+              <button
+                type="button"
+                onClick={handleDebugDirectBrowserProbe}
+                style={debugButtonStyle}
+              >
+                Debug API Probe
+              </button>
+            )}
           </form>
         </div>
       </div>
@@ -570,6 +571,7 @@ function EyeIcon() {
         strokeLinecap="round"
         strokeLinejoin="round"
       />
+
       <path
         d="M12 15.25A3.25 3.25 0 1 0 12 8.75a3.25 3.25 0 0 0 0 6.5Z"
         stroke="currentColor"
@@ -596,12 +598,15 @@ function EyeOffIcon() {
         strokeWidth="1.8"
         strokeLinecap="round"
       />
+
       <path
         d="M10.58 10.58a2.1 2.1 0 0 0 2.84 2.84"
         stroke="currentColor"
         strokeWidth="1.8"
         strokeLinecap="round"
+        strokeLinejoin="round"
       />
+
       <path
         d="M9.1 5.6A10.7 10.7 0 0 1 12 5.25c6.25 0 9.75 6.75 9.75 6.75a18.1 18.1 0 0 1-3.02 3.92"
         stroke="currentColor"
@@ -609,12 +614,15 @@ function EyeOffIcon() {
         strokeLinecap="round"
         strokeLinejoin="round"
       />
+
       <path
         d="M14.12 6.03a3.28 3.28 0 0 1 3.85 3.85"
         stroke="currentColor"
         strokeWidth="1.8"
         strokeLinecap="round"
+        strokeLinejoin="round"
       />
+
       <path
         d="M6.42 6.92C3.7 8.77 2.25 12 2.25 12S5.75 18.75 12 18.75c1.7 0 3.18-.5 4.43-1.19"
         stroke="currentColor"
